@@ -507,6 +507,40 @@ DMA, 0Bh for IRQ 7, DMA 3) read 01h, DMA 0 and no IRQ. See
 The 82C929's WSS has no IRQ 5: `acermagic_s20` with `ULTRA16=530,1,5,1` gives `WSS:530 IRQ:7
 DMA:1` and the AUTOEXEC.BAT line, and WSSPLAY plays on IRQ 7, DMA 1.
 
+## Aztech Sound Galaxy (non-PnP): AZT1605, AZTPR16, AZT2316A/R
+
+Built from Linux `sound/isa/galaxy` (azt1605.c, azt2316.c, galaxy.c) and 86Box
+`snd_azt2316a.c`. `init_aztech` runs in the `/NOPNP` order after the OPTi probes and before the
+non-PnP SB16 one, which would otherwise report the DSP 2.01/3.01 as "already active". At 220h-280h
+the DSP must reset, give version 2.01 or 3.01 and answer `08h 05h` with type 0Ch (AZT1605), 09h
+(AZTPR16), 11h (AZT2316A) or 12h (AZT2316R). The setup ports at SB base + 400h are read, opened
+with bit 7 of +404h, written and read back; the EEPROM (DSP `08h 08h`) is never written. SB mode
+is `09h 01h`, `/XWSS` writes the WSS configuration register and sends `09h 00h`; the AZT1605
+gets a DSP reset after either, as in Linux. The AZTPR16 has no `/XWSS` (86Box's mode command for
+it is different and unknown elsewhere).
+
+The AZTPR16 (Sound Galaxy Pro 16) is experimental: its setup register layout (SB IRQ and MPU IRQ
+in byte 1, the SB DMA in byte 3, the CD fields) comes only from 86Box's reverse engineering in
+`snd_azt2316a.c`, with no Linux driver or Aztech documentation to check it against. The tests
+below show only that UNISOUND agrees with 86Box. Pro 16 owners: please send `UNISOUND /NOPNP
+/LOG` and `UNISOUND /NOPNP /R` (see the README's Wanted section).
+
+86Box `azt1605`, `aztpr16`, `azt2316a`, `azt2316r` on nopnp (and the final build on pnp2 too):
+
+| Commands | Result |
+|---|---|
+| `/NOPNP /R` at power-on | ADD:220 IRQ:5 DMA:1 WSS:530 MPU:330/I9 JOY:200 (AZTPR16 also CD:Panasonic) |
+| `/NOPNP` (defaults) | the same; DMAPLAY 220 IRQ 5 DMA 1, MPUDET 330, OPLDET 388 |
+| `BLASTER=A220 I7 D0 P300 U5 J0`, `/NOPNP` | DMAPLAY IRQ 7 DMA 0 (AZT1605: "DMA 0 ignored", DMA 1), MPUDET 300 only, `/R` agrees |
+| `ULTRA16=E80,1,11,0`, `/NOPNP /XWSS` | WSSPLAY E80: IRQ 11 DMA 1; MPU 300 kept; OPL 388 |
+| no variables, `/NOPNP /XWSS`, then `/NOPNP` | WSSPLAY 530: IRQ 7 DMA 0 and the `SET ULTRA16=530,0,7,0` hint; back in SB mode DMAPLAY IRQ 5 DMA 1 |
+| `addr=0240` (AZT1605, AZT2316A), `BLASTER=A220 I10 D3 P330 U7` | found at 240h, A220 not used; DMAPLAY 240 IRQ 10 DMA 3 (AZT1605 IRQ 7 DMA 1), MPU 330 |
+| `UNISOUND_CD=Y11` / `C0` (AZTPR16) | CD:Panasonic I11, then the interface turned off |
+
+`sb2.0`, `sb1.5`, `sbprov1` and an active AZT2320 (type 13h) are not taken for a Sound Galaxy,
+and DMAPLAY still plays on them afterwards. In 86Box the SB part keeps playing in WSS mode and a
+disabled MPU-401 still answers; on a real card neither is expected.
+
 ## The non-PnP SB16 check and older DSPs
 
 On a real Sound Blaster Pro 2, fix-3's non-PnP SB16 check logged `SB16 220: E1 AA` on the first

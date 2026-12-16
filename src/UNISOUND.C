@@ -476,6 +476,11 @@ int init_opti928(void);
 void probe_opti_ctl(void);
 int init_opti930(void);
 int init_es688(void);
+int init_aztech(void);
+int azt_onehot(unsigned v, int *t);
+unsigned char azt_bit(int v, int *t);
+void azt_decode(int chip, unsigned char *c, int *f);
+void azt_print(int port, int chip, unsigned char *c, int wirq, int wdma, int wrdma);
 int init_nonpnp_fallback(void);
 void sb_dsp_flush(int port);
 int opt_value(char *s);
@@ -771,7 +776,8 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929), init_aztech and init_nonpnp_sb16 in turn. init_aztech comes before
+      init_nonpnp_sb16, which would call its DSP 2.01/3.01 "already active".
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -833,7 +839,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
         return 0;
     }
     if (nopnp_mode == 1) {
-        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
+        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 && init_aztech() == 0 &&
             init_nonpnp_sb16() == 0) {
             puts("No card detected");
             no_card_hint();
@@ -3899,7 +3905,7 @@ int init_nonpnp_sb16(void)
                "A jumpered Creative SB or SB Pro needs no setup; other cards may need options.",
                nopnp_mode == 1 ? "" : "\n", old_maj, old_min, old_port);
         if (nopnp_mode == 0) {
-            printf("\nESS ES688/ES1688 or OPTi chip? Try /NOPNP.");
+            printf("\nESS ES688/ES1688, OPTi or Aztech chip? Try /NOPNP.");
         }
         /* configure_pnp ends the line itself after a plain PnP scan */
         if (nopnp_mode != 0 || opt_log != 0) {
@@ -5960,7 +5966,7 @@ int init_nonpnp_fallback(void)
 {
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
+        if (init_es688() || init_opti930() || init_opti928() || init_aztech()) {
             return 1;
         }
     }
@@ -6605,4 +6611,352 @@ int init_es688(void)
         }
     }
     return 0;
+}
+
+/* ---- Aztech Sound Galaxy, non-PnP ----
+   The setup ports at SB base + 400h hold the card's live configuration, 3 bytes on the AZT1605
+   and 4 on the others; bit 7 of SB base + 404h opens them for writing (Linux
+   sound/isa/galaxy/galaxy.c, 86Box src/sound/snd_azt2316a.c). At power-on the card loads them
+   from its EEPROM when the JMPCFG jumper says so, and Aztech's CONFIG.EXE saves its settings
+   there (DSP command 08h 08h addr value; 86Box snd_sb_dsp.c). UNISOUND writes only the live
+   registers, as Linux does, and never the EEPROM. */
+#define AZT_1605 0 /* AZT1605: Nova 16 Extra, Pro 16 II (MMSN822); DSP 2.01, type 0Ch */
+#define AZT_PR16 1 /* AZTPR16: Pro 16 (MMSN808/812); DSP 2.01, type 09h; layout from 86Box only */
+/* AZT2316A/R: Washington 16, Pro 16 AB, Waverider 32+, Pro 16 II (MMSN845); DSP 3.01, type
+   11h (A) or 12h (R) */
+#define AZT_2316 2
+
+/* One bit per choice, lowest bit first: the IRQ fields, and the two-bit DMA fields (0 = none,
+   shown as DMA 4). AZT2316 and AZTPR16 IRQ 2 is IRQ 9. */
+int azt_irq_a[4] = {9, 5, 7, 10};     /* AZT2316 and AZTPR16 SB and MPU-401 IRQ */
+int azt_irq_b[4] = {9, 3, 5, 7};      /* AZT1605 SB and MPU-401 IRQ */
+int azt_cdirq_a[4] = {5, 11, 12, 15}; /* AZT2316 CD IRQ */
+int azt_cdirq_b[4] = {11, 12, 15, 0}; /* AZT1605 and AZTPR16 CD IRQ */
+int azt_dma[4] = {4, 0, 1, 3};
+
+/* Return t[i] for the lowest of bits 0-3 set in v, or 0 if none is. */
+int azt_onehot(unsigned v, int *t)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (v >> i & 1) {
+            return t[i];
+        }
+    }
+    return 0;
+}
+
+/* Return the bit that selects v in t (bit i for t[i]), or 0 if v isn't there. */
+unsigned char azt_bit(int v, int *t)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (t[i] == v && v != 0) {
+            return 1 << i;
+        }
+    }
+    return 0;
+}
+
+/* Decode the configuration bytes c of chip (AZT_*) into f: SB IRQ, SB DMA, WSS base, MPU-401
+   base, MPU-401 IRQ, gameport, CD interface (index into azt_print's names), CD base, IRQ and
+   DMA; 0 is off or none, except DMA 4 = none. Layouts: AZT1605 and AZT2316 from Linux azt1605.c
+   and azt2316.c, AZTPR16 from 86Box snd_azt2316a.c (aztpr16_config_write). */
+void azt_decode(int chip, unsigned char *c, int *f)
+{
+    static unsigned wss[4] = {0x530, 0x604, 0xe80, 0xf40};
+    static unsigned cds[4] = {0x310, 0x320, 0x340, 0x350};
+    int *irq = chip == AZT_1605 ? azt_irq_b : azt_irq_a;
+    unsigned char w = chip == AZT_2316 ? c[1] : c[2]; /* WSS base bits 1-0, enable bit 2 */
+    f[2] = w & 4 ? wss[w & 3] : 0;
+    if (chip == AZT_2316) {
+        /* 0: SB base 1-0, SB IRQ 5-2, SB DMA 7-6. 1: WSS, game 3, MPU 330 4, MPU on 5, CD base
+           7-6. 2: CD type 2-0, CD DMA 5-4 (0, 1, 3) and 7-6 (5, 6, 7). 3: MPU IRQ 3-0, CD IRQ
+           7-4 */
+        f[0] = azt_onehot(c[0] >> 2, irq);
+        f[1] = azt_dma[c[0] >> 6];
+        f[3] = c[1] & 0x20 ? (c[1] & 0x10 ? 0x330 : 0x300) : 0;
+        f[4] = azt_onehot(c[3], irq);
+        f[5] = c[1] & 8;
+        f[6] = (c[2] & 7) > 4 ? 6 : c[2] & 7;
+        f[7] = cds[c[1] >> 6];
+        f[8] = azt_onehot(c[3] >> 4, azt_cdirq_a);
+        f[9] = c[2] & 0x30 ? azt_dma[(c[2] >> 4) & 3] : c[2] & 0xc0 ? 4 + (c[2] >> 6) : 4;
+    } else {
+        /* 0: SB base 1-0, MPU 330 2, MPU on 3, game 4, CD 7-5 (AZT1605: Panasonic 5, Mitsumi
+           6). 1: SB IRQ 3-0, MPU IRQ 7-4. 2: WSS, CD IRQ 5-3 (AZTPR16: 6-4), AZT1605 CD DMA
+           7-6. AZTPR16 3: SB DMA 2-0 (0, 1, 3), WSS 16-bit DMA 5-3. The AZT1605's SB DMA is
+           wired to 1 (86Box commit bac61c9c). */
+        f[0] = azt_onehot(c[1], irq);
+        f[1] = chip == AZT_1605 ? 1 : c[3] & 1 ? 0 : c[3] & 2 ? 1 : c[3] & 4 ? 3 : 4;
+        f[3] = c[0] & 8 ? (c[0] & 4 ? 0x330 : 0x300) : 0;
+        f[4] = azt_onehot(c[1] >> 4, irq);
+        f[5] = c[0] & 0x10;
+        f[7] = 0;
+        if (chip == AZT_1605) {
+            f[6] = c[0] & 0x20 ? 1 : c[0] & 0x40 ? 3 : 0;
+            f[8] = azt_onehot(c[2] >> 3, azt_cdirq_b);
+            f[9] = azt_dma[c[2] >> 6];
+        } else {
+            f[6] = c[0] & 0xe0 ? (c[0] & 0xe0) == 0x20 ? 1 : 5 : 0;
+            f[8] = azt_onehot(c[2] >> 4, azt_cdirq_b);
+            f[9] = 4;
+        }
+    }
+}
+
+/* Print the Settings line (no newline) from the configuration bytes c of the chip at port. In
+   WSS mode (wirq > 0) the codec's IRQ and DMAs, which its write-only configuration register
+   holds, are given instead of the SB part's. */
+void azt_print(int port, int chip, unsigned char *c, int wirq, int wdma, int wrdma)
+{
+    static char *cd[7] = {"", "Panasonic", "Sony", "Mitsumi", "Aztech", "Mitsumi/Sony/Aztech", "?"};
+    int f[10];
+    azt_decode(chip, c, f);
+    if (wirq > 0) {
+        printf("Settings: WSS:%X IRQ:%d DMA:%d", f[2], wirq, wdma);
+        if (wrdma >= 0) {
+            printf("/%d", wrdma);
+        }
+    } else {
+        printf("Settings: ADD:%X IRQ:%d DMA:%d WSS:%X", port, f[0], f[1], f[2]);
+    }
+    if (f[3] != 0) {
+        printf(" MPU:%X/I%d", f[3], f[4]);
+    }
+    printf(" JOY:%X", f[5] ? 0x200 : 0);
+    if (f[6] != 0) {
+        printf(" CD:%s", cd[f[6]]);
+        if (f[7] != 0) {
+            printf(" %X", f[7]);
+        }
+        if (f[8] != 0) {
+            printf(" I%d", f[8]);
+        }
+        if (f[9] != 4) {
+            printf(" D%d", f[9]);
+        }
+    }
+}
+
+/* /NOPNP: detect and configure a non-PnP Aztech Sound Galaxy (AZT1605, AZTPR16, AZT2316A/R).
+   At 220h-280h a DSP must reset and report version 2.01 or 3.01, then answer Aztech's get-type
+   command 08h 05h with a known type, as Linux galaxy.c identifies the card; another DSP at that
+   version gets a reset afterwards. The SB base stays where it is: the setup ports move with it
+   (Linux keeps it too). Applies the SB IRQ and DMA (BLASTER I, D), MPU-401 (P, U; U may not be
+   the SB or WSS IRQ, as Linux requires), gameport (J0 = off) and the WSS base (ULTRA16), and
+   keeps the CD interface, which C0 turns off and Y gives an IRQ. Then selects SB mode (DSP
+   09h 01h) or, with /XWSS, WSS mode: the SB IRQ and DMA are turned off, as Linux does, the WSS
+   configuration register gets the codec's IRQ and DMA from ULTRA16 (default 530, DMA 0, IRQ 7)
+   and DSP 09h 00h follows. The AZT1605 needs a DSP reset after the mode command (Linux). The
+   AZTPR16 has another mode command (86Box), so it stays in SB mode. /R decodes the setup ports
+   and writes nothing. Returns 1 if a card was found, else 0. */
+int init_aztech(void)
+{
+    static char *names[4] = {"AZT1605", "AZTPR16", "AZT2316A", "AZT2316R"};
+    static unsigned wss[4] = {0x530, 0x604, 0xe80, 0xf40};
+    unsigned char c[4] = {0};
+    unsigned char maj = 0;
+    unsigned char min = 0;
+    unsigned char type = 0;
+    unsigned char sbi;
+    unsigned char mpui;
+    unsigned char wa = 0;
+    unsigned char gate;
+    int chip = -1;
+    int port;
+    int n;
+    int i;
+    int *irqt;
+    int audio;
+    int wss_irq = 7; /* the WSS codec's IRQ, DMA and record DMA (ULTRA16; -1 = none) */
+    int wss_pdma = 0;
+    int wss_rdma = -1;
+    int u16;
+    for (port = 0x220; port <= 0x280; port += 0x20) {
+        if (!sb_dsp_reset(port)) {
+            continue;
+        }
+        sb_dsp_write(port, 0xe1);
+        maj = sb_dsp_read(port);
+        min = sb_dsp_read(port);
+        if ((maj != 2 && maj != 3) || min != 1) {
+            continue;
+        }
+        sb_dsp_flush(port);
+        sb_dsp_write(port, 8);
+        sb_dsp_write(port, 5);
+        type = sb_dsp_read(port);
+        dlog("Aztech %X: DSP %d.%02d, 08 05: %02X", port, maj, min, type);
+        if (maj == 2 && type == 0x0c) {
+            chip = AZT_1605;
+        } else if (maj == 2 && type == 9) {
+            chip = AZT_PR16;
+        } else if (maj == 3 && (type == 0x11 || type == 0x12)) {
+            chip = AZT_2316;
+        }
+        if (chip >= 0) {
+            break;
+        }
+        sb_dsp_reset(port);
+    }
+    if (chip < 0) {
+        return 0;
+    }
+    n = chip == AZT_1605 ? 3 : 4;
+    for (i = 0; i < n; i++) {
+        c[i] = inportb(port + 0x400 + i);
+    }
+    gate = inportb(port + 0x404);
+    dlog("Aztech %X: %02X %02X %02X %02X, 404h %02X", port + 0x400, c[0], c[1], c[2], c[3], gate);
+    printf("Card detected: Aztech %s at [%Xh]\n", names[chip + (type == 0x12)], port);
+    if (opt_read != 0) {
+        puts("Reading card current settings...");
+        azt_print(port, chip, c, 0, 0, 0);
+        puts("");
+        return 1;
+    }
+    if (opt_disable != 0) {
+        puts("Non-PnP card, can't be disabled. Card left unchanged.");
+        return 1;
+    }
+    if (parse_blaster()) {
+        puts("Loading BLASTER values...");
+        if (sb_port != port) {
+            printf("A%X not used: the SB base stays at %Xh (the setup ports move with it).\n",
+                   sb_port, port);
+        }
+    } else {
+        puts("Loading default values...");
+    }
+    sb_port = port;
+    irqt = chip == AZT_1605 ? azt_irq_b : azt_irq_a;
+    if (sb_irq == 2) {
+        sb_irq = 9;
+    }
+    sbi = azt_bit(sb_irq, irqt);
+    if (sbi == 0) {
+        sb_irq = 5;
+        sbi = azt_bit(5, irqt);
+    }
+    if (chip == AZT_1605 && sb_dma != 1) {
+        printf("DMA %d ignored: the AZT1605's SB DMA is always 1.\n", sb_dma);
+    }
+    if (chip == AZT_1605 || (sb_dma != 0 && sb_dma != 3)) {
+        sb_dma = 1;
+    }
+    if (chip == AZT_PR16 && opt_xwss != 0) {
+        puts("/XWSS ignored: WSS mode isn't supported on the AZTPR16.");
+        opt_xwss = 0;
+    }
+    wss_port = 0x530;
+    u16 = parse_ultra16(&wss_port, &wss_pdma, &wss_irq, &wss_rdma);
+    if (wss_irq == 5) { /* no IRQ 5 in the WSS configuration register (Linux galaxy.c) */
+        wss_irq = 7;
+        u16 = 0;
+    }
+    for (i = 0; i < 4; i++) {
+        if (wss[i] == wss_port) {
+            wa = i;
+        }
+    }
+    audio = opt_xwss != 0 ? wss_irq : sb_irq;
+    if (mpu_irq == 2) {
+        mpu_irq = 9;
+    }
+    mpui = azt_bit(mpu_irq, irqt);
+    if (mpui == 0 || mpu_irq == audio) {
+        mpu_irq = irqt[0] != audio ? irqt[0] : irqt[3];
+        mpui = azt_bit(mpu_irq, irqt);
+    }
+    if (mpu_port == 0) {
+        mpui = 0;
+    } else if (mpu_port != 0x300) {
+        mpu_port = 0x330;
+    }
+    joy_port = joy_port != 0 ? 0x200 : 0;
+    if (chip == AZT_2316) {
+        c[0] = (c[0] & 3) | (opt_xwss != 0 ? 0 : sbi << 2 | (sb_dma == 3 ? 3 : sb_dma + 1) << 6);
+        c[1] = (c[1] & 0xc0) | wa | 4 | (joy_port ? 8 : 0) | (mpu_port == 0x330 ? 0x10 : 0) |
+               (mpu_port ? 0x20 : 0);
+        c[2] &= 0xf7;
+        c[3] = (c[3] & 0xf0) | mpui;
+    } else {
+        c[0] = (c[0] & 0xe3) | (mpu_port == 0x330 ? 4 : 0) | (mpu_port ? 8 : 0) |
+               (joy_port ? 0x10 : 0);
+        c[1] = (opt_xwss != 0 ? 0 : sbi) | mpui << 4;
+        c[2] = (c[2] & 0xf8) | wa | 4;
+        if (chip == AZT_PR16) {
+            c[3] = (c[3] & 0xf8) | (sb_dma == 0 ? 1 : sb_dma == 1 ? 2 : 4);
+        }
+    }
+    /* The CD interface (Panasonic, Sony, Mitsumi or Aztech; an IDE one is jumpered) is kept:
+       C0 turns it off with its IRQ and DMA, Y sets the IRQ of one that is on. */
+    if (ide_given != 0 && ide_port == 0) {
+        if (chip == AZT_2316) {
+            c[2] = 0;
+            c[3] &= 0x0f;
+        } else {
+            c[0] &= 0x1f;
+            c[2] &= chip == AZT_1605 ? 7 : 0x8f;
+        }
+    } else if (ide_irq != 0 &&
+               (chip == AZT_2316 ? c[2] & 7 : c[0] & (chip == AZT_1605 ? 0x60 : 0xe0))) {
+        i = azt_bit(ide_irq, chip == AZT_2316 ? azt_cdirq_a : azt_cdirq_b);
+        if (i != 0 && chip == AZT_2316) {
+            c[3] = (c[3] & 0x0f) | i << 4;
+        } else if (i != 0) {
+            c[2] = chip == AZT_1605 ? (c[2] & 0xc7) | i << 3 : (c[2] & 0x8f) | i << 4;
+        }
+    }
+    dlog("Aztech: writing %02X %02X %02X %02X", c[0], c[1], c[2], c[3]);
+    outportb(port + 0x404, gate | 0x80);
+    for (i = 0; i < n; i++) {
+        outportb(port + 0x400 + i, c[i]);
+    }
+    outportb(port + 0x404, gate & 0x7f);
+    delay(10);
+    for (i = 0; i < n; i++) {
+        c[i] = inportb(port + 0x400 + i);
+    }
+    if (opt_xwss != 0) {
+        /* WSS configuration register: IRQ 7, 9, 10, 11 = 1-4 in bits 5-3, DMA as on the OPTi
+           82C929 (Linux galaxy.c, WSS_CONFIG_*) */
+        unsigned char dbits = wss_pdma == 3 ? 3 : wss_pdma + 1;
+        if (wss_pdma == 0 && wss_rdma == 1) {
+            dbits = 5;
+        } else if (wss_pdma != 0 && wss_rdma == 0) {
+            dbits = wss_pdma == 1 ? 6 : 7;
+        } else {
+            wss_rdma = -1;
+        }
+        if ((inportb(wss_port + 3) & 0x3f) != 4) {
+            printf("No WSS codec answers at %X.\n", wss_port);
+        }
+        outportb(wss_port, (wss_irq == 7 ? 1 : wss_irq - 7) << 3 | dbits);
+    }
+    if (chip != AZT_PR16) {
+        sb_dsp_write(port, 9);
+        sb_dsp_write(port, opt_xwss != 0 ? 0 : 1);
+        if (chip == AZT_1605) {
+            sb_dsp_reset(port);
+        }
+    }
+    dlog("Aztech: %02X %02X %02X %02X, 404h %02X", c[0], c[1], c[2], c[3], inportb(port + 0x404));
+    azt_print(port, chip, c, opt_xwss != 0 ? wss_irq : 0, wss_pdma, wss_rdma);
+    if (mpu_port != 0) {
+        hint_mpu = mpu_port;
+    }
+    puts(opt_xwss != 0 ? " [WSS mode]" : " [SB Mode]");
+    sbpro_mixer_set();
+    idx45_write(sb_port, 0xe, 0x20); /* output filter off, mono, as for the AZT2320 */
+    print_mixer("Aztech", -1, -1);
+    if (opt_xwss == 0) {
+        print_blaster_hint(port, sb_irq, sb_dma, -1);
+    } else if (!u16) {
+        printf("ULTRA16 is missing or not valid, so programs can't find the WSS codec.\n"
+               "Add to AUTOEXEC.BAT: SET ULTRA16=%X,%d,%d,%d\n",
+               wss_port, wss_pdma, wss_irq, wss_rdma >= 0 ? wss_rdma : wss_pdma);
+    }
+    return 1;
 }
