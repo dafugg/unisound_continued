@@ -530,6 +530,58 @@ detected." A first version counted the old DSP as found and dropped the hint, bu
 already set up (CS4236B, ES1869, YMF719) also answers at 220h under `/NOPNP`, and so would a
 Crystal or ESS chip set up by the BIOS, so the hint and the exit code stay.
 
+## `/NOPNP` and the Media Vision Pro AudioSpectrum
+
+86Box has four: `pas` (the original PAS, no MVD101, fixed at 388h), `pasplus`, `pas16` and
+`pas16d`. Before this change `/NOPNP` printed "No card detected" on all four; the SB part of the
+three MVD101 cards answers at 220h from power-on (86Box's DSP 2.00 on IRQ 7, DMA 1), so the
+non-PnP SB16 check reported "SB-compatible DSP v2.00 at 220h". The probe (`init_pas`) and setup
+follow Media Vision's MVSOUND.SYS 3.11 (from the PAS 1.44 Windows driver package, disassembled:
+detection, the 9A01h wake-up with board IDs BCh-BFh, and the registers it writes), BSD
+`pasreg.h` and Linux `pas2_card.c`/`pas2_mixer.c`.
+
+Results (`pas16-v2-t1`; nopnp and pnp2 print the same lines):
+
+| BLASTER, options | `pas16`, `pas16d` | `pasplus` |
+|---|---|---|
+| not set | `ADD:220 IRQ:5 DMA:1 MPU:330/I9 JOY:201 PAS:388/I7/D3`, MVA508 mixer set; DMAPLAY 220 plays on IRQ 5, DMA 1; OPLDET 388 and MPUDET 330 found; `/R` reads the same back | `ADD:220 IRQ:7 DMA:1 JOY:201 PAS:388/I10/D3`: MVD101 rev 1, so the SB IRQ and DMA are the jumpers' (IRQ 7, found with DSP command F2h), and the PAS's own IRQ moves off 7 to 10; National mixer set; DMAPLAY 220 plays on IRQ 7, DMA 1; OPLDET found; no MPU-401 |
+| `A240 I10 D3 P300 U5 Q11 K5 J0`, `/V50 /VB80 /VT20 /VF99 /VW30` | DMAPLAY 240 plays on IRQ 10, DMA 3; MPUDET 300 found; `/R`: `ADD:240 IRQ:10 DMA:3 MPU:300/I5 JOY:0 PAS:388/I11/D5` | DMAPLAY 240 on IRQ 7, DMA 1 (jumpers); K5 refused on the 8-bit card, PAS DMA 1 |
+| `A220 I7 D1 P330` | `PAS:388/I10/D3` (off the SB's IRQ 7); DMAPLAY 220 on IRQ 7, DMA 1; MPUDET 330 found | the same as not set |
+| then `/NOPNP /D` | DMAPLAY 220 finds nothing; `/R`: `SB:off` | the same |
+
+`pas` is reported as the original PAS with nothing to set up; OPLDET finds its FM at 388h. Not
+tested: the 9A01h wake-up and the move to another base with BLASTER `R` (86Box's card answers at
+388h until a reset; an earlier run with `R384` printed "The card didn't move to 384; it stays at
+388", see [86BOX-DIFFERENCES.md](86BOX-DIFFERENCES.md)), the 10-bit alias check in the probe
+(86Box decodes 16 address bits), the PAS's own PCM on its IRQ and DMA, the MPU-401 IRQ, and the
+CDPC (86Box has none).
+
+The PAS Plus mixer: MVSOUND.SYS's own routines (file offsets DA0h for the LMC835, DE9h for the
+LMC1982, called from its load-time setup at 24A2h) were followed bit for bit, and 86Box's
+`pasplus` decodes the same serial stream on B88h into its LMC835/LMC1982 state. To see that the
+writes take effect, a tone was keyed on the OPL (a 55-byte FMTONE.COM written for this, run
+again after each UNISOUND) and the 86Box MCP's `sound_level` read the FM ("music") stream, which
+86Box scales by the LMC835 FM input and the LMC1982 volume (`pas16-v2-snd-pasplus`, peak level):
+
+| Command | FM peak | Expected from the codes sent |
+|---|---|---|
+| power-on (86Box's reset values) | -8.4 dB | |
+| `UNISOUND /NOPNP` (VOL 85, FM 80) | -23.4 dB | FM +8 dB, volume -12 dB |
+| `/VF0`, `/VF50`, `/VF99` | -42.4, -30.4, -18.4 dB | FM -12, 0, +12 dB: 12 dB steps |
+| `/VF99 /V50`, `/V0`, `/V99` | -46.4, -90.3, -6.4 dB | volume -40 dB, -80 dB, 0 dB |
+| `/VF99 /V99 /VB0 /VT0` | -3.7 dB (RMS -9.7 against -8.7) | bass and treble cut change the tone |
+
+On a real card the mixer is untested; the input levels in particular rely on MVSOUND.SYS's step
+table and on 86Box's reading of the LMC835 codes.
+
+Regression (`sb16_pnp`, `sb16`, `sbprov2`, `ess_es1869`, `ess_es1688`, `opti_82c930`,
+`acermagic_s20` and `mirosound_pcm10` (the 82C929 cards), `cs4236b`, `ymf719`, `guspnp`,
+`sbawe32_pnp` on pnp2 and nopnp; `UNISOUND /LOG`, `/NOPNP /LOG`, `/R`, `/NOPNP /R`, `/?`; main
+against this build, `pas16-v2-regref`/`-regnew`): 84 of 120 commands identical. The other 36
+differ only in the hint after an SB-compatible DSP ("ESS ES688/ES1688, OPTi or Media Vision
+chip? Try /NOPNP.", 20) and in a `LOG: PAS: none` line where `/NOPNP` reaches the PAS probe (16);
+the non-PnP `sb16` is still found after it.
+
 ## Regression check
 
 The fixed build ran the full baseline matrix again. 171 of the 175 runs gave identical output.

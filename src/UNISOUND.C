@@ -476,6 +476,16 @@ int init_opti928(void);
 void probe_opti_ctl(void);
 int init_opti930(void);
 int init_es688(void);
+unsigned char pas_in(unsigned reg);
+void pas_out(unsigned reg, unsigned char val);
+void pas_mix(unsigned char reg, unsigned char val);
+void pas_nsc_bits(unsigned char v, int lmc835);
+void pas_lmc835(unsigned char b);
+void pas_lmc1982(unsigned char reg, unsigned char val);
+void pas_lmc835_set(unsigned char ch, int v, int boost);
+int pas_detect(void);
+void pas_wake(unsigned char id, unsigned base);
+int init_pas(void);
 int init_nonpnp_fallback(void);
 void sb_dsp_flush(int port);
 int opt_value(char *s);
@@ -486,7 +496,7 @@ unsigned char sb_dsp_read(int port);
 int ess_mixer_writable(int port, unsigned char reg, unsigned char mask);
 unsigned char ess_ext_read(int port, unsigned char reg);
 void ess_ext_set(int port, unsigned char reg, unsigned char sel);
-void ess_irq_test(int port);
+int ess_irq_test(int port);
 void dlog(char *fmt, ...);
 
 /* Entry point. Uppercases every argument and parses the options into the global settings:
@@ -771,7 +781,7 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929), init_pas (Media Vision) and init_nonpnp_sb16 in turn.
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -833,7 +843,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
         return 0;
     }
     if (nopnp_mode == 1) {
-        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
+        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 && init_pas() == 0 &&
             init_nonpnp_sb16() == 0) {
             puts("No card detected");
             no_card_hint();
@@ -3899,7 +3909,7 @@ int init_nonpnp_sb16(void)
                "A jumpered Creative SB or SB Pro needs no setup; other cards may need options.",
                nopnp_mode == 1 ? "" : "\n", old_maj, old_min, old_port);
         if (nopnp_mode == 0) {
-            printf("\nESS ES688/ES1688 or OPTi chip? Try /NOPNP.");
+            printf("\nESS ES688/ES1688, OPTi or Media Vision chip? Try /NOPNP.");
         }
         /* configure_pnp ends the line itself after a plain PnP scan */
         if (nopnp_mode != 0 || opt_log != 0) {
@@ -4072,7 +4082,7 @@ void print_mixer(char *name, int x3d, int gain)
 {
     printf("%s Mixer [VOL:%d WAV:%d FM:%d LIN:%d CD:%d MIC:%d", name, master_vol, wave_vol, fm_vol,
            line_vol, cd_vol, mic_vol);
-    if (memcmp(name, "SB", 2) == 0) {
+    if (memcmp(name, "SB", 2) == 0 || memcmp(name, "MV", 2) == 0 || *name == 'N') {
         printf(" PC:%d TRB:%d BAS:%d", pcspk_vol, treble_lvl, bass_lvl);
     }
     if (memcmp(name, "Ya", 2) == 0) {
@@ -5960,7 +5970,7 @@ int init_nonpnp_fallback(void)
 {
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
+        if (init_es688() || init_opti930() || init_opti928() || init_pas()) {
             return 1;
         }
     }
@@ -6196,6 +6206,394 @@ int init_opti930(void)
     return 0;
 }
 
+/* Media Vision Pro AudioSpectrum (PAS Plus, PAS16, PAS16 Basic/16D, CDPC). Register numbers are
+   those of a card at its default base, 388h; a card at another base answers at the register
+   XOR (base XOR 388h), as Media Vision's MVSOUND.SYS 3.11 translates them (the bases it allows,
+   388/384/38C/288/280/284/28C, give the same ports as adding base - 388h, which Linux
+   sound/oss/pas2_card.c does). Register names and bits: the BSD sys/dev/isa/pasreg.h. */
+unsigned pas_xor = 0;
+
+unsigned char pas_in(unsigned reg)
+{
+    return inportb(reg ^ pas_xor);
+}
+
+void pas_out(unsigned reg, unsigned char val)
+{
+    outportb(reg ^ pas_xor, val);
+}
+
+/* Write an MVA508 mixer register (PAS16): the address byte (80h | reg), then the value, each as
+   a 16-bit write of the byte twice to 78Ah, as MVSOUND.SYS does for every write (Linux does it
+   for MVD101 revision D, whose MVA508 interface fails on byte writes to 78Bh). */
+void pas_mix(unsigned char reg, unsigned char val)
+{
+    outport(0x78a ^ pas_xor, (0x80 | reg) * 0x101);
+    outport(0x78a ^ pas_xor, val * 0x101);
+}
+
+/* The National Semiconductor mixer of the PAS Plus and CDPC (an LMC835 for the inputs and an
+   LMC1982 for master, bass and treble, as 86Box src/sound/snd_pas16.c names them) is written
+   serially through B88h, as MVSOUND.SYS 3.11 does it (its routines at file offsets DA0h and
+   DE9h): bit 0 carries the data, bit 1 is the clock, bit 2 the LMC835 strobe and bit 4 is high
+   except during an LMC1982 transfer; MVSOUND keeps bits 7-6 and sets bits 5 and 3. Bytes go
+   out least significant bit first. pas_ser is the last value written: B88h reads back FFh on
+   86Box's PAS Plus, and MVSOUND keeps such a copy for boards it can't read. */
+unsigned char pas_ser;
+
+/* Send v: for each bit the clock toggles twice. An LMC835 byte starts with the clock high, so
+   each bit is the clock falling, the data bit, then the clock rising; an LMC1982 byte starts
+   with it low, so each bit is the data bit with the clock rising, then the clock falling. */
+void pas_nsc_bits(unsigned char v, int lmc835)
+{
+    int i;
+    for (i = 0; i < 8; i++, v >>= 1) {
+        pas_ser ^= 2;
+        if (lmc835) {
+            pas_out(0xb88, pas_ser);
+        }
+        pas_ser = (pas_ser & 0xfe) | (v & 1);
+        pas_out(0xb88, pas_ser);
+        pas_ser ^= 2;
+        pas_out(0xb88, pas_ser);
+    }
+}
+
+/* One LMC835 byte (an address has bit 7 set): all four control bits high, the 8 bits, then the
+   strobe pulsed low latches it. */
+void pas_lmc835(unsigned char b)
+{
+    pas_ser = (pas_ser & 0xc0) | 0x3f;
+    pas_out(0xb88, pas_ser);
+    pas_nsc_bits(b, 1);
+    pas_out(0xb88, pas_ser ^ 4);
+    pas_out(0xb88, pas_ser);
+}
+
+/* Set LMC1982 register reg (0-7, sent as 40h + reg): bit 4 and the clock low, the address,
+   bit 4 high, the data, 12 writes of wait, then bit 4 pulsed low for 4 writes ends it. */
+void pas_lmc1982(unsigned char reg, unsigned char val)
+{
+    int i;
+    pas_ser = (pas_ser & 0xc0) | 0x2d;
+    pas_out(0xb88, pas_ser);
+    pas_nsc_bits(0x40 | reg, 0);
+    pas_ser ^= 0x10;
+    pas_out(0xb88, pas_ser);
+    pas_nsc_bits(val, 0);
+    for (i = 0; i < 16; i++) {
+        pas_out(0xb88, i < 12 ? pas_ser : pas_ser ^ 0x10);
+    }
+    pas_out(0xb88, pas_ser);
+}
+
+/* Set LMC835 input ch (1-7; ch + 7 is the other side) to /V level v. Each input has 13 steps,
+   from 12 dB cut to flat or, with bit 6 set in the address and the data byte, from flat to
+   12 dB boost; the step codes are MVSOUND.SYS's table at offset B6Eh. With boost, v 0-99 spans
+   -12 to +12 dB, else -12 dB to flat (none of them mutes). */
+void pas_lmc835_set(unsigned char ch, int v, int boost)
+{
+    static unsigned char step[13] = {0x00, 0x20, 0x10, 0x08, 0x04, 0x02, 0x12,
+                                     0x2a, 0x16, 0x01, 0x29, 0x1d, 0x2f};
+    int s = v * (boost ? 24 : 12) / 99;
+    unsigned char b = 0;
+    if (s > 12) {
+        b = 0x40;
+        s -= 12;
+    }
+    pas_lmc835(0x80 | b | ch);
+    pas_lmc835(step[s] | b);
+    pas_lmc835(0x80 | b | (ch + 7));
+    pas_lmc835(step[s] | b);
+}
+
+/* Look for a PAS at the base pas_xor selects. The interrupt mask register (B8Bh) must not read
+   FFh and its board revision bits 7-5 must be 0, 1 or 7 and read only: writing them inverted
+   must not change them (MVSOUND.SYS and Linux both test this, and MVSOUND rejects revisions
+   2-6). Before that write, the operation mode registers EF8Bh and FF8Bh must differ: a card that
+   decodes only 10 or 12 address bits sees B8Bh, EF8Bh and FF8Bh as one port (38Bh or F8Bh, an
+   OPL port for many), so it would pass the revision test without this read-only check. /LOG
+   shows the three reads unless B8Bh reads FFh. Returns the revision + 1, or 0 if no PAS answers. */
+int pas_detect(void)
+{
+    unsigned char m = pas_in(0xb8b);
+    unsigned char om1 = pas_in(0xef8b);
+    unsigned char om2 = pas_in(0xff8b);
+    unsigned char b;
+    if (m != 0xff) {
+        dlog("PAS %X: B8B %02X EF8B %02X FF8B %02X", 0x388 ^ pas_xor, m, om1, om2);
+    }
+    b = m >> 5;
+    if (m == 0xff || om1 == om2 || (b > 1 && b < 7)) {
+        return 0;
+    }
+    pas_out(0xb8b, m ^ 0xe0);
+    om1 = pas_in(0xb8b);
+    pas_out(0xb8b, m);
+    return ((om1 ^ m) & 0xe0) ? 0 : b + 1;
+}
+
+/* Send the board ID and base >> 2 to the master decode port 9A01h (write only), 20 times as
+   MVSOUND.SYS does, which wakes board `id` (BCh for the first board, up to BFh) and moves it to
+   base. On a card that decodes 10 address bits 9A01h is the game port, 201h, where a write only
+   starts the joystick timers. */
+void pas_wake(unsigned char id, unsigned base)
+{
+    int i;
+    for (i = 0; i < 20; i++) {
+        outportb(0x9a01, id);
+        outportb(0x9a01, base >> 2);
+    }
+}
+
+/* /NOPNP: detect and configure a Media Vision Pro AudioSpectrum with an MVD101 controller (PAS
+   Plus, PAS16, PAS16 Basic/16D, CDPC), as MVSOUND.SYS sets it up for DOS games:
+   - find the card at the bases MVSOUND.SYS allows; if none answers, wake it with board IDs BCh-BFh
+     at 388h (pas_wake), and then move it to BLASTER R if that is another allowed base;
+   - the PAS's own IRQ (Q) and DMA (K), its game port (J), and the bus and codec settings Linux
+     and MVSOUND both write (BF88h one wait state, BF8Ah prescaler 8, B88h resets released, B8Ah
+     unmuted with the 17.9 kHz filter, 838Ah 18h on 16-bit cards but the CDPC);
+   - the mixer: master, bass, treble, FM, PCM, SB, line, CD, mic and PC speaker on the MVA508
+     (PAS16, 16D); on the National Semiconductor mixer (PAS Plus, CDPC) the same in the order
+     MVSOUND.SYS sends them at load time (its code at offset 24A2h): LMC1982 input 2, both
+     volumes muted, loudness and stereo enhance off, bass, treble, stereo mode; the LMC835
+     inputs; then the volumes;
+   - Sound Blaster emulation (the "ThunderBoard" DSP 2.00 on the card, in hardware: PAS16C.DOC from
+     Media Vision says MVSOUND.SYS /U can unload itself once the board is set up) at BLASTER A,
+     I, D; and the MPU-401 (UART mode) at P, U. COMPATIBILITY_ENABLE (F788h) bit 1 turns SB on,
+     bit 0 the MPU-401; EMULATION_ADDRESS (F789h) holds address bits 7-4 of both. The SB IRQ and
+     DMA (FB8Ah) are programmable only from MVD101 revision 4 (FF88h), as MVSOUND.SYS tests;
+     older boards set them with jumpers, so the SB IRQ is found with DSP command F2h instead.
+     The MPU-401 is set up from revision 4 too (revision D and later, where dosdays.co.uk says
+     it was added).
+   The original PAS (no MVD101, board revision 0) is only reported: it has jumpers and no SB
+   emulation. With /R the settings are read back and nothing is written; /D turns the SB and
+   MPU-401 emulation off. Returns 1 if a card was found, else 0. */
+int init_pas(void)
+{
+    static unsigned bases[7] = {0x388, 0x384, 0x38c, 0x288, 0x280, 0x284, 0x28c};
+    /* IRQ to IO_CONFIGURATION_3 (F38Ah) code, and to the FB8Ah SB/MPU IRQ code (0 = none);
+       pasreg.h, Linux pas2_card.c, and MVSOUND.SYS's own table for F38Ah */
+    static unsigned char irqc[16] = {0, 0, 1, 2, 3, 4, 5, 6, 0, 1, 7, 8, 9, 0, 10, 11};
+    static unsigned char eirqc[13] = {0, 0, 1, 2, 0, 3, 0, 4, 0, 1, 5, 6, 7};
+    static unsigned char dmac[8] = {4, 1, 2, 3, 0, 5, 6, 7}; /* DMA to F389h code */
+    static int eirqs[8] = {0, 9, 3, 5, 7, 10, 11, 12}; /* code 1 is IRQ 2, which is 9 on an AT */
+    static char *names[5] = {"Plus", "16 Basic/16D", "16 (Sony CD-ROM)", "16", "CDPC"};
+    unsigned char id = 0xbc;
+    unsigned char om1, om2, chip, ec, cfg;
+    int lv[8];
+    int bas, trb, mva508, qset;
+    int rev = 0;
+    int i;
+    int base = 0x388;
+    int pirq, pdma, sbok;
+    int got = 0; /* the IRQ that answered DSP command F2h */
+    int jumpers;
+    for (i = 0; i < 7 && rev == 0; i++) {
+        pas_xor = bases[i] ^ 0x388;
+        rev = pas_detect();
+    }
+    if (rev == 0 && opt_read == 0) {
+        pas_xor = 0;
+        for (; id < 0xc0 && rev == 0; id++) {
+            pas_wake(id, 0x388);
+            rev = pas_detect();
+        }
+        id--;
+    }
+    if (rev == 0) {
+        dlog("PAS: none");
+        return 0;
+    }
+    base = 0x388 ^ pas_xor;
+    om1 = pas_in(0xef8b);
+    om2 = pas_in(0xff8b);
+    chip = pas_in(0xff88);
+    if (rev == 1) {
+        printf(
+            "Card detected: Media Vision Pro AudioSpectrum (original) at [%Xh]\n"
+            "Its IRQ and DMA are set by jumpers and it has no SB emulation: nothing to set up.\n",
+            base);
+        return 1;
+    }
+    /* OPERATION_MODE_1 (EF8Bh): bit 3 a 16-bit codec, bits 1-0 the CD-ROM interface (0 none, 2
+       Sony, 3 SCSI). pasreg.h names 6 the PAS Plus, Ch the 16 Basic, Eh the CDPC, Fh the PAS16;
+       86Box's PAS Plus reads 7. MVSOUND.SYS takes OPERATION_MODE_2 (FF8Bh) bit 2 for a board
+       with a 16-bit codec but the National mixer, which pasreg.h's table makes the CDPC; it
+       uses the MVA508 only when EF8Bh bit 3 is set and FF8Bh bit 2 is not. */
+    mva508 = (om1 & 8) && !(om2 & 4);
+    i = om2 & 4 ? 4 : om1 & 8 ? ((om1 & 3) == 0 ? 1 : (om1 & 3) == 2 ? 2 : 3) : 0;
+    printf("Card detected: Media Vision Pro AudioSpectrum %s at [%Xh], MVD101 rev %d\n", names[i],
+           base, chip);
+    jumpers = chip < 4;
+    if (opt_read != 0) {
+        /* /R: decode F38Ah, F389h, F788h, F789h, FB8Ah and F388h as the setup below writes them */
+        cfg = pas_in(0xf788);
+        ec = pas_in(0xfb8a);
+        puts("Reading card current settings...");
+        printf("Settings: ");
+        if (cfg & 2) {
+            printf("ADD:%X ", 0x200 | (pas_in(0xf789) & 0x0f) << 4);
+            if (jumpers) {
+                printf("(IRQ and DMA by jumpers) ");
+            } else {
+                printf("IRQ:%d DMA:%d ", eirqs[(ec >> 3) & 7], ec >> 6);
+            }
+        } else {
+            printf("SB:off ");
+        }
+        if (cfg & 1) {
+            printf("MPU:%X/I%d ", 0x300 | (pas_in(0xf789) & 0xf0), eirqs[ec & 7]);
+        }
+        pirq = pas_in(0xf38a) & 0x0f;
+        for (i = 0; i < 16 && (irqc[i] != pirq || pirq == 0); i++) {
+        }
+        pdma = dmac[pas_in(0xf389) & 7]; /* the table is its own inverse; code 0 is no DMA */
+        printf("JOY:%X PAS:%X/I%d/D", pas_in(0xf388) & 0x40 ? 0x201 : 0, base, i < 16 ? i : 0);
+        if ((pas_in(0xf389) & 7) == 0) {
+            puts("-");
+        } else {
+            printf("%d\n", pdma);
+        }
+        return 1;
+    }
+    puts(parse_blaster() ? "Loading BLASTER values..." : "Loading default values...");
+    if (opt_disable != 0) {
+        pas_out(0xf788, pas_in(0xf788) & ~3);
+        puts("SB and MPU-401 emulation turned off.");
+        return 1;
+    }
+    /* BLASTER R moves the card to another of MVSOUND.SYS's bases. The FM synth moves with it, so
+       AdLib programs no longer find it at 388h. */
+    for (i = 0; i < 7 && bases[i] != aux_ctl_port; i++) {
+    }
+    if (i < 7 && aux_ctl_port != base) {
+        pas_wake(id, aux_ctl_port);
+        pas_xor = aux_ctl_port ^ 0x388;
+        if (pas_detect()) {
+            base = aux_ctl_port;
+        } else {
+            printf("The card didn't move to %X; it stays at %X.\n", aux_ctl_port, base);
+            pas_xor = base ^ 0x388;
+        }
+    }
+    /* the PAS's own IRQ and DMA, for native PAS programs: BLASTER Q and K, else Media Vision's
+       defaults IRQ 7 and DMA 3 (10 and 1 if the SB part uses those); DMA 5-7 need a 16-bit card */
+    qset = irq2 > 0 && irqc[irq2] != 0;
+    pirq = qset ? irq2 : sb_irq == 7 ? 10 : 7;
+    pdma = sb_dma == 3 ? 1 : 3;
+    if (wss_dma_set && wss_dma != 4 && (wss_dma < 4 || (om1 & 8))) {
+        pdma = wss_dma;
+    }
+    pas_out(0xbf88, 1);
+    pas_out(0xf388, (pas_in(0xf388) & 0xbf) | (joy_port > 0 ? 0x40 : 0));
+    joy_port = joy_port > 0 ? 0x201 : 0;
+    pas_out(0xf389, dmac[pdma]);
+    pas_out(0xf38a, (pas_in(0xf38a) & 0xf0) | irqc[pirq]);
+    pas_out(0xbf8a, 8);
+    if (om1 & 8) {
+        pas_out(0x838a, om2 & 4 ? 0 : 0x18);
+    }
+    /* B88h: 17h releases the resets on the 16-bit cards; on the National mixer boards
+       MVSOUND.SYS writes 17h, or 97h when FF8Bh bit 0 is set, before the mixer */
+    pas_ser = !mva508 && (om2 & 1) ? 0x97 : 0x17;
+    pas_out(0xb88, pas_ser);
+    pas_out(0xb8a, 0x21);
+    /* SB emulation: base 2x0, IRQ 2/9, 3, 5, 7, 10, 11, 12, DMA 0, 1, 3; MPU-401 at 3x0 */
+    sb_port &= 0x2f0;
+    if (sb_irq > 12 || eirqc[sb_irq] == 0) {
+        sb_irq = 5;
+    }
+    if (sb_dma != 0 && sb_dma != 3) {
+        sb_dma = 1;
+    }
+    if (jumpers || mpu_port < 0x300) {
+        mpu_port = 0;
+    }
+    if (mpu_irq < 0 || mpu_irq > 12 || eirqc[mpu_irq] == 0) {
+        mpu_irq = 9;
+    }
+    pas_out(0xf789, (mpu_port & 0xf0) | (sb_port >> 4 & 0x0f));
+    if (!jumpers) {
+        pas_out(0xfb8a, sb_dma << 6 | eirqc[sb_irq] << 3 | eirqc[mpu_irq]);
+    }
+    pas_out(0xf788, (pas_in(0xf788) & ~3) | 2 | (mpu_port ? 1 : 0));
+    sbok = sb_dsp_reset(sb_port);
+    if (sbok && (jumpers || opt_log)) {
+        /* the IRQ the board's jumpers chose: DSP command F2h raises it */
+        got = ess_irq_test(sb_port);
+        if (jumpers && got) {
+            sb_irq = got;
+        }
+    }
+    if (got == pirq && jumpers && !qset) {
+        /* the jumpers put the SB on the PAS's default IRQ: move the PAS */
+        pirq = pirq == 7 ? 10 : 7;
+        pas_out(0xf38a, (pas_in(0xf38a) & 0xf0) | irqc[pirq]);
+    }
+    printf("Settings: ADD:%X IRQ:%d DMA:%d", sb_port, sb_irq, sb_dma);
+    if (mpu_port) {
+        printf(" MPU:%X/I%d", mpu_port, mpu_irq);
+        hint_mpu = mpu_port;
+    }
+    printf(" JOY:%X PAS:%X/I%d/D%d\n", joy_port, base, pirq, pdma);
+    if (jumpers) {
+        printf("This board sets its SB IRQ and DMA with jumpers.\n"
+               "%s; the DMA (BLASTER D) can't be checked.\n",
+               got ? "The IRQ answered a test" : "No IRQ answered a test (BLASTER I used)");
+    }
+    if (!sbok) {
+        printf("No SB DSP answers at %X.\n", sb_port);
+    }
+    /* inputs FM, record monitor, line, CD, mic, PCM, PC speaker and SB, as both mixers number
+       them; bass and treble 0-12, 6 flat, on both */
+    lv[0] = fm_vol;
+    lv[1] = 0;
+    lv[2] = line_vol;
+    lv[3] = cd_vol;
+    lv[4] = mic_vol;
+    lv[5] = wave_vol;
+    lv[6] = pcspk_vol;
+    lv[7] = wave_vol;
+    bas = bass_lvl < 0 ? 6 : bass_lvl * 12 / 99;
+    trb = treble_lvl < 0 ? 6 : treble_lvl * 12 / 99;
+    if (mva508) {
+        /* MVA508 (pasreg.h; Linux pas2_mixer.c): 1 master (6 bits), 3 bass, 4 treble, 5 mode (no
+           loudness or stereo enhancement); output mixer channels 10h + input (5 bits) */
+        pas_mix(1, master_vol * 63 / 99);
+        pas_mix(3, bas);
+        pas_mix(4, trb);
+        pas_mix(5, 0);
+        for (i = 0; i < 8; i++) {
+            pas_mix(0x10 + i, lv[i] * 31 / 99);
+        }
+        print_mixer("MVA508", -1, -1);
+    } else {
+        /* LMC1982 (86Box snd_pas16.c): 0 input select (1 = input 2, the mixed output), 1
+           loudness and stereo enhance, 2 bass, 3 treble, 4 and 5 the two volumes (0 is 0 dB,
+           each step 2 dB down to 28h, -80 dB), 6 mode (5 stereo). LMC835 inputs 1-7 as lv[];
+           MVSOUND.SYS allows boost on FM, line, CD and mic, keeps PCM, the record monitor and
+           input 7 at or below flat, and uses input 7 as the SB's on MVD101 boards, so that
+           gets the louder of /VW and /VP. */
+        pas_lmc1982(0, 1);
+        pas_lmc1982(4, 0x28);
+        pas_lmc1982(5, 0x28);
+        pas_lmc1982(1, 0);
+        pas_lmc1982(2, bas);
+        pas_lmc1982(3, trb);
+        pas_lmc1982(6, 5);
+        for (i = 0; i < 7; i++) {
+            pas_lmc835_set(i + 1, i == 6 && lv[7] > lv[6] ? lv[7] : lv[i], (0x1d >> i) & 1);
+        }
+        i = 0x28 - master_vol * 40 / 99;
+        pas_lmc1982(4, i);
+        pas_lmc1982(5, i);
+        print_mixer("National", -1, -1);
+    }
+    print_blaster_hint(sb_port, sb_irq, sb_dma, -1);
+    return 1;
+}
+
 /* Discard bytes waiting in the DSP read buffer at port (data-available is bit 7 of port + 0x0E),
    such as the 0xAA a DSP reset leaves or the reply to an earlier command, so the next command
    reads its own reply. Reads at most 16 bytes, so a port with no card answering 0xFF is harmless. */
@@ -6363,10 +6761,11 @@ void irq_hook(int n, unsigned off)
     setvect(v, (void interrupt (*)(void))MK_FP(_CS, off));
 }
 
-/* /LOG: find out which IRQ the ESS chip at port really uses, as ESSCFG does: with handlers on
-   IRQ 3, 5, 7, 9 and 10 (unmasked for the test), send DSP command 0xF2 (raise an interrupt)
-   up to three times. The vectors and masks are restored afterwards. */
-void ess_irq_test(int port)
+/* Find out which IRQ the SB DSP at port really uses, as ESSCFG does: with handlers on IRQ 3, 5,
+   7, 9 and 10 (unmasked for the test), send DSP command 0xF2 (raise an interrupt) up to three
+   times. The vectors and masks are restored afterwards. Used with /LOG on ESS chips, and on PAS
+   boards whose SB IRQ is set by jumpers. Returns the IRQ that fired, or 0. */
+int ess_irq_test(int port)
 {
     static int irqs[5] = {3, 5, 7, 9, 10};
     int i, t, k;
@@ -6403,6 +6802,7 @@ void ess_irq_test(int port)
     enable();
     dlog("F2 IRQ, %d tries: 3=%d 5=%d 7=%d 9=%d 10=%d", t, irq_hits[3], irq_hits[5], irq_hits[7],
          irq_hits[9], irq_hits[10]);
+    return got;
 }
 
 /* /NOPNP: detect and configure a non-PnP ESS ES688/ES1688. For each base from 0x220 to 0x260 it
