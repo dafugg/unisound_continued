@@ -102,9 +102,18 @@ A few card IDs and the options `/XSLAM` and `/XESSB` are experimental: see
 - **OPTi 82C929 (MAD16 Pro):** for example the Boca Research Sound Expression 4294 and SE1440.
   SB Pro mode, with the MPU-401 (BLASTER P and U); experimental, see
   [Wanted](#wanted-testers-and-pnp-dumps).
+- **C-Media CMI8328:** for example the AudioExcel AV500 and Zoltrix Audio Plus 3200, found at
+  the WSS base set by the card's jumpers (530, E80, F40 or 604). SB Pro mode at 220 or 240 (IRQ
+  3, 5, 7, 9, 10 or 11, DMA 0, 1 or 3), or WSS mode with `/XWSS`; the MPU-401 (BLASTER P: 300,
+  310, 320, 330, 332, 334 or 336; U: 3, 5, 7 or 9), the gameport at 200 (J0 turns it off) and the
+  codec's mixer. The CD-ROM interface is left as it is; `C0` turns it off. Untested: 86Box has
+  no CMI8328, so this follows Linux's `snd-cmi8328` driver and Eric Voirin's
+  [CM8328](https://github.com/oerg866/cm8328) DOS tool; see
+  [Wanted](#wanted-testers-and-pnp-dumps).
 
-On the OPTi 82C928, 82C929 and 82C930, `/NOPNP /XWSS` sets up Windows Sound System mode instead of
-SB Pro mode, as OPTi's own SNDINIT does; OPTi's documentation treats them as one mode at a time.
+On the OPTi 82C928, 82C929 and 82C930, and the C-Media CMI8328, `/NOPNP /XWSS` sets up Windows
+Sound System mode instead of SB Pro mode, as OPTi's own SNDINIT does; OPTi's documentation treats
+them as one mode at a time, and on the CMI8328 the SB part hides the codec while it is on.
 The WSS base, DMA and IRQ come from `ULTRA16=port,dma,irq,record dma`, which programs such as
 Mpxplay read to find the WSS codec, and not from BLASTER. The port is 530, E80, F40 or 604 (hex),
 the DMAs 0, 1 or 3 and the IRQ 7, 9, 10 or 11, or also 5 on the 82C930 (the 82C928 and 82C929
@@ -117,6 +126,9 @@ On a real 82C930 the SB part keeps answering, but once anything sets up WSS (`/X
 program's own WSS driver, which also works after a plain `/NOPNP`), it plays on the WSS DMA with
 no IRQ, so SB programs fail until `UNISOUND /NOPNP` runs again. The same happens on a real
 82C931 (PnP) after a program's WSS driver: SB plays with no IRQ until `UNISOUND` runs again.
+The CMI8328's WSS base is set by jumpers, so `ULTRA16` must name the base UNISOUND finds (or it
+prints the right line); its WSS has no IRQ 5, as on the 82C928 and 82C929, and WSS mode turns its
+SB part off.
 
 On GUS PnP (InterWave) cards, UNISOUND reads `ULTRASND=port,dma,dma2,irq,irq2` instead of
 BLASTER. The GF1 goes at the port (220, 230, 240, 250 or 260 hex), its second range at port +
@@ -175,7 +187,9 @@ in `UNISOUND_CD` instead, for example `SET UNISOUND_CD=C170 Y15`. UNISOUND reads
 BLASTER, so if both set a field, `UNISOUND_CD` wins.
 
 Proprietary interfaces, and the CD interface on other non-PnP chips, are left as
-they are (on the 82C929, for example). The aim is to get the
+they are (on the 82C929, for example). The CMI8328 keeps its CD interface (Panasonic, Sony/
+Mitsumi/Wearnes or IDE, with a port from 300 to 370) as it finds it, since where its IDE
+interface decodes isn't documented; `C0` turns it off, and `/R` shows it. The aim is to get the
 CD-ROM connectors working on every supported card. Reports of how a card's CD interface behaves
 with its vendor's driver are welcome.
 
@@ -230,6 +244,7 @@ If you have one of these cards, please open a GitHub issue with:
 | ESS1878, ESS1879 | ESS ES1878 / ES1879 | ES1869 | ESS's data sheets give them the ES1869's layout and bypass key; 86Box ES1869 with each chip's internal PnP ROM from its data sheet |
 | ESS0100, ESS0102 | ESS ES688/ES1688 PnP cards | ES968 layout (SB and FM on LD0), MPU-401 on LD1 with its own IRQ, game port LD2, IDE LD3 | only 86Box's `ess_ess0100_pnp` and `ess_ess0102_pnp`, whose PnP data is a reconstruction, not a dump from a real card. A `UNISOUND /LOG` from a real card, and whether sound, FM and MIDI work, would settle it |
 | none (`/NOPNP`) | OPTi 82C929 (MAD16 Pro): Boca Research Sound Expression 4294 and SE1440, miro PCM10, Acer Magic S20 | OPTi 82C929, SB Pro or WSS (`/XWSS`, `ULTRA16`) | its data sheet; 86Box `acermagic_s20` and `mirosound_pcm10`, where it leaves the same registers as OPTi's own SNDINIT; on real hardware a Boca Research SE1440 (82C929), a NewCom High Fidelity 16i and a Turtle Beach Monte Carlo (both 82C929A) work in SB mode, and the Monte Carlo also in WSS mode (`/XWSS`). WSS reports from other cards are still wanted |
+| none (`/NOPNP`) | C-Media CMI8328: AudioExcel AV500, Zoltrix Audio Plus 3200 (AV305, AV500) | CMI8328, SB Pro or WSS (`/XWSS`, `ULTRA16`) | Linux `snd-cmi8328` and Eric Voirin's CM8328 tool only; 86Box has no CMI8328. Wanted: `UNISOUND /NOPNP /R /LOG` before anything else has set the card up, then `UNISOUND /NOPNP /LOG`, and whether DMAPLAY/WSSPLAY, FM, the MPU-401 and the gameport work |
 
 ### Held back: need a PnP dump first
 
@@ -353,7 +368,9 @@ itself as an ES1869.
   hex and which logical device it uses for what, and after the setup each configured logical
   device's registers 30h, 60h-65h and 70h-75h read back;
 - the WSS codec's registers I0-I31 on Crystal, Yamaha, OPTi and GUS PnP cards;
-- with `/NOPNP`: the OPTi 82C924/925, 82C930 and 82C928 probes' reads; the SB16 reply at each
+- with `/NOPNP`: the OPTi 82C924/925, 82C930 and 82C928 probes' reads; for the CMI8328, at
+  each WSS base, the base to base + 3 before anything, CFG1, CFG3 and CFG3 toggled, and once
+  found, CFG1-3 written and read back and the codec's registers; the SB16 reply at each
   base; and for the ES688/ES1688, for each base tried, 2xEh/2xAh before anything, the reset byte
   and how long it took, the bytes flushed and the E7h reply, then B1h/B2h before and after, the
   bytes written, mixer 40h before and after, and which IRQ an F2h interrupt arrived on (the test

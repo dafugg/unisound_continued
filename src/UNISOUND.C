@@ -475,6 +475,9 @@ void opti928_write(unsigned port, unsigned char val);
 int init_opti928(void);
 void probe_opti_ctl(void);
 int init_opti930(void);
+unsigned char cmi8328_read(unsigned base, unsigned char reg);
+void cmi8328_write(unsigned base, unsigned char reg, unsigned char val);
+int init_cmi8328(void);
 int init_es688(void);
 int init_nonpnp_fallback(void);
 void sb_dsp_flush(int port);
@@ -771,7 +774,7 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929), init_cmi8328 and init_nonpnp_sb16 in turn.
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -834,7 +837,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
     }
     if (nopnp_mode == 1) {
         if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
-            init_nonpnp_sb16() == 0) {
+            init_cmi8328() == 0 && init_nonpnp_sb16() == 0) {
             puts("No card detected");
             no_card_hint();
             puts("");
@@ -5960,7 +5963,7 @@ int init_nonpnp_fallback(void)
 {
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
+        if (init_es688() || init_opti930() || init_opti928() || init_cmi8328()) {
             return 1;
         }
     }
@@ -6194,6 +6197,310 @@ int init_opti930(void)
         return 1;
     }
     return 0;
+}
+
+/* C-Media CMI8328: read configuration register reg (61h-63h, CFG1-CFG3) of the chip at the WSS
+   base. Each access writes the unlock bytes 43h and 21h, then the register number, to base + 3,
+   and the value is then read at the base (Linux sound/isa/cmi8328.c; Eric Voirin's CM8328 DOS
+   tool, github.com/oerg866/cm8328, does the same). */
+unsigned char cmi8328_read(unsigned base, unsigned char reg)
+{
+    outportb(base + 3, 0x43);
+    outportb(base + 3, 0x21);
+    outportb(base + 3, reg);
+    return inportb(base);
+}
+
+/* C-Media CMI8328: write val to configuration register reg. The value goes to base + 3 too,
+   after the unlock bytes and the register number (Linux sound/isa/cmi8328.c). */
+void cmi8328_write(unsigned base, unsigned char reg, unsigned char val)
+{
+    outportb(base + 3, 0x43);
+    outportb(base + 3, 0x21);
+    outportb(base + 3, reg);
+    outportb(base + 3, val);
+}
+
+/* /NOPNP: detect and configure a non-PnP C-Media CMI8328 (AudioExcel AV500, Zoltrix Audio Plus
+   3200 and other cards with a CS4231A codec). The chip sits at its WSS base, set by jumpers to
+   530, E80, F40 or 604; its codec is at base + 4, and the OPL3 (388) and gameport (200) are fixed.
+   Register bits, from Linux sound/isa/cmi8328.c, as Voirin's CM8328 also uses them:
+   CFG1 (61h): bit 0 SB off, bit 1 gameport on, bits 4:2 SB IRQ (1-6 = 3, 5, 7, 9, 10, 11), bits
+   6:5 SB DMA (0 none, 1-3 = 0, 1, 3), bit 7 SB base 240. CFG2 (62h): bits 1:0 CD-ROM interface
+   (none, Panasonic, Sony/Mitsumi/Wearnes, IDE), bit 2 MPU-401 on, bits 4:3 its IRQ (3, 5, 7, 9),
+   bits 7:5 its port (300, 310, 320, 330, 332, 334, 336). CFG3 (63h): the CD-ROM IRQ (bits 2:0, as
+   CFG1), DMA (bits 4:3) and port (bits 7:5, 300-370).
+   Probe: at each base, CFG1 must not read FFh (Linux), and CFG3 bit 5 (the CD-ROM port, 300 or
+   310) must take a toggled value and then the old one back. Only base + 3 is written, which on a
+   WSS card is the read-only ID register. 86Box's WSS and AZT2316A answer the ID (04h, bit 6 the
+   IRQ test) at all four ports and take a write to any of them as the configuration register (IRQ
+   and DMA, write only): a base that reads like that is skipped before any write. A CMI8328 should
+   not read like that, since its base returns the configuration registers (not checked on a real
+   card). An AD1816 commits each write to base + 3 to its current indirect register: if the base
+   read like its status register (bit 7 set, bit 6 clear) and the probe failed, the register's two
+   bytes read first are written back. The probe runs after the OPTi ones, so an OPTi card in WSS mode is never touched.
+   SB and WSS are one mode at a time: with SB on, the chip hides the codec and plays SB through
+   it (Linux). /XWSS turns SB off and writes the WSS configuration register at the base (write
+   only; IRQ 7, 9, 10, 11 and DMA 0, 1, 3 coded as on the 82C929; Linux) from ULTRA16. The codec's
+   mixer only answers with SB off, and Voirin found the official MIX.COM clearing and setting
+   CFG1 bit 0 again before using it; CFG1 is written with SB off first and then twice with the
+   final value, as Voirin's tool does after the official driver. The CD-ROM interface is kept as
+   found unless C0 turns it off: the IDE port of this chip isn't documented.
+   Untested: 86Box has no CMI8328. Returns 1 if the chip was found, else 0. */
+int init_cmi8328(void)
+{
+    static unsigned bases[4] = {0x530, 0xe80, 0xf40, 0x604};
+    static int irqs[8] = {0, 3, 5, 7, 9, 10, 11, 0}; /* CFG1 bits 4:2, CFG3 bits 2:0 */
+    static int dmas[4] = {-1, 0, 1, 3};              /* CFG1 bits 6:5, CFG3 bits 4:3 */
+    static unsigned mports[8] = {0x300, 0x310, 0x320, 0x330, 0x332, 0x334, 0x336, 0};
+    static int mirqs[4] = {3, 5, 7, 9};
+    static char *cds[4] = {"", "MKE", "Sony", "IDE"};
+    unsigned base = 0;
+    unsigned char r[4]; /* base to base + 3 read before any write */
+    unsigned char c1 = 0;
+    unsigned char c2;
+    unsigned char c3 = 0;
+    unsigned char t = 0;
+    unsigned char cfg1 = 0;
+    unsigned char cfg2;
+    unsigned char cfg3;
+    unsigned char b;
+    int codec = 0;   /* the codec answered and its mixer was set */
+    int wss_irq = 7; /* the WSS codec's IRQ, DMA and record DMA (ULTRA16; -1 = none) */
+    int wss_pdma = 0;
+    int wss_rdma = -1;
+    int u16;
+    int i;
+    int j;
+    int found = 0;
+    for (i = 0; i < 4 && !found; i++) {
+        base = bases[i];
+        for (j = 0; j < 4; j++) {
+            r[j] = inportb(base + j);
+        }
+        if (r[0] == r[3] && r[1] == r[3] && r[2] == r[3] && (r[3] & 0x3f) == 4) {
+            dlog("CMI8328 %X: %02X at base to base + 3, a WSS: skipped", base, r[3]);
+            continue;
+        }
+        c1 = cmi8328_read(base, 0x61);
+        c3 = cmi8328_read(base, 0x63);
+        t = 0;
+        if (c1 != 0xff) {
+            cmi8328_write(base, 0x63, c3 ^ 0x20);
+            t = cmi8328_read(base, 0x63);
+            cmi8328_write(base, 0x63, c3);
+            found = t == (c3 ^ 0x20) && cmi8328_read(base, 0x63) == c3;
+        }
+        dlog("CMI8328 %X: %02X %02X %02X %02X, CFG1 %02X, CFG3 %02X, toggled %02X", base, r[0],
+             r[1], r[2], r[3], c1, c3, t);
+        if (!found && (r[0] & 0xc0) == 0x80) {
+            outportb(base + 2, r[2]);
+            outportb(base + 3, r[3]);
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+    c2 = cmi8328_read(base, 0x62);
+    printf("Card detected: C-Media CMI8328 at [%Xh]\n", base);
+    if (opt_read != 0) {
+        /* /R: decode CFG1-CFG3 and write nothing. The WSS IRQ and DMA are write only. */
+        puts("Reading card current settings...");
+        if (c1 & 1) {
+            printf("Settings: WSS:%X", base);
+        } else {
+            printf("Settings: ADD:%X IRQ:%d DMA:%d WSS:%X", c1 & 0x80 ? 0x240 : 0x220,
+                   irqs[(c1 >> 2) & 7], dmas[(c1 >> 5) & 3], base);
+        }
+        if (c2 & 4) {
+            printf(" MPU:%X/I%d", mports[c2 >> 5], mirqs[(c2 >> 3) & 3]);
+        }
+        printf(" JOY:%X", c1 & 2 ? 0x200 : 0);
+        if (c2 & 3) {
+            printf(" CD:%s/%X/I%d", cds[c2 & 3], 0x300 + (c3 >> 5) * 0x10, irqs[c3 & 7]);
+            if (c3 & 0x18) {
+                printf("/D%d", dmas[(c3 >> 3) & 3]);
+            }
+        }
+        puts(c1 & 1 ? " [WSS mode]" : " [SB Mode]");
+        return 1;
+    }
+    puts(parse_blaster() ? "Loading BLASTER values..." : "Loading default values...");
+    /* the base is the jumpered one; ULTRA16 gives the WSS IRQ and DMAs */
+    wss_port = base;
+    u16 = parse_ultra16(&wss_port, &wss_pdma, &wss_irq, &wss_rdma);
+    if (wss_port != base || wss_irq == 5) { /* the CMI8328's WSS has no IRQ 5 (Linux) */
+        wss_port = base;
+        if (wss_irq == 5) {
+            wss_irq = 7;
+        }
+        u16 = 0;
+    }
+    if (sb_port == 0x240) {
+        cfg1 = 0x80;
+    } else {
+        sb_port = 0x220;
+    }
+    switch (sb_irq) {
+        case 3:
+            cfg1 |= 1 << 2;
+            break;
+        case 7:
+            cfg1 |= 3 << 2;
+            break;
+        case 2:
+        case 9:
+            sb_irq = 9;
+            cfg1 |= 4 << 2;
+            break;
+        case 10:
+            cfg1 |= 5 << 2;
+            break;
+        case 11:
+            cfg1 |= 6 << 2;
+            break;
+        default:
+            sb_irq = 5;
+            cfg1 |= 2 << 2;
+    }
+    switch (sb_dma) {
+        case 0:
+            cfg1 |= 1 << 5;
+            break;
+        case 3:
+            cfg1 |= 3 << 5;
+            break;
+        default:
+            sb_dma = 1;
+            cfg1 |= 2 << 5;
+    }
+    if (opt_xwss > 0) {
+        cfg1 = 1; /* SB off, its IRQ and DMA none, as Linux sets it */
+    }
+    if (joy_port < 1) {
+        joy_port = 0;
+    } else {
+        cfg1 |= 2;
+        joy_port = 0x200;
+    }
+    cfg2 = c2 & 3;
+    cfg3 = c3;
+    if (mpu_port != 0) {
+        for (j = 0; j < 7 && mports[j] != mpu_port; j++) {
+        }
+        if (j == 7) {
+            j = 3;
+            mpu_port = 0x330;
+        }
+        cfg2 |= 4 | j << 5;
+        switch (mpu_irq) {
+            case 3:
+                break;
+            case 5:
+                cfg2 |= 1 << 3;
+                break;
+            case 7:
+                cfg2 |= 2 << 3;
+                break;
+            default:
+                mpu_irq = 9;
+                cfg2 |= 3 << 3;
+        }
+    }
+    if (ide_given != 0) {
+        if (ide_port == 0) {
+            cfg2 &= 0xfc;
+            cfg3 = 0;
+        } else {
+            printf("The CMI8328's CD-ROM interface is kept as it is: C%X ignored.\n", ide_port);
+        }
+    }
+    cmi8328_write(base, 0x61, cfg1 | 1);
+    cmi8328_write(base, 0x62, cfg2);
+    cmi8328_write(base, 0x63, cfg3);
+    cmi8328_write(base, 0x61, cfg1 & 0xfe);
+    cmi8328_write(base, 0x61, cfg1 | 1);
+    delay(10);
+    /* the codec's mixer, SB off: AUX1 (I2/I3) is CD and AUX2 (I4/I5) FM on these cards (Linux),
+       I6/I7 the DAC; I18/I19, line in, need MODE2 (I12 bit 6), which is put back */
+    b = inportb(base + 4);
+    if (b != 0xff && !(b & 0x80)) {
+        unsigned char fm = fm_vol > 0 ? (100 - fm_vol) * 31 / 97 : 0x80;
+        unsigned char cd = cd_vol > 0 ? (100 - cd_vol) * 31 / 97 : 0x80;
+        unsigned char line = line_vol > 0 ? (100 - line_vol) * 31 / 97 : 0x80;
+        unsigned char wave = wave_vol > 0 ? (100 - wave_vol) * 63 / 97 : 0x80;
+        outportb(base + 4, 0xc);
+        b = inportb(base + 5);
+        idx45_write(base, 0xc, b | 0x40);
+        idx45_write(base, 2, cd);
+        idx45_write(base, 3, cd);
+        idx45_write(base, 4, fm);
+        idx45_write(base, 5, fm);
+        idx45_write(base, 6, wave);
+        idx45_write(base, 7, wave);
+        idx45_write(base, 0x12, line);
+        idx45_write(base, 0x13, line);
+        idx45_write(base, 0xc, b);
+        if (opt_log != 0) {
+            log_codec(base + 4);
+        }
+        codec = 1;
+    }
+    if (opt_xwss > 0) {
+        unsigned char dbits = wss_pdma == 3 ? 3 : wss_pdma + 1;
+        if (wss_pdma == 0 && wss_rdma == 1) {
+            dbits = 5;
+        } else if (wss_pdma != 0 && wss_rdma == 0) {
+            dbits = wss_pdma == 1 ? 6 : 7;
+        } else {
+            wss_rdma = -1;
+        }
+        outportb(base, (wss_irq == 7 ? 1 : wss_irq - 7) << 3 | dbits);
+        printf("Settings: WSS:%X IRQ:%d DMA:%d", base, wss_irq, wss_pdma);
+        if (wss_rdma >= 0) {
+            printf("/%d", wss_rdma);
+        }
+    } else {
+        cmi8328_write(base, 0x61, cfg1);
+        cmi8328_write(base, 0x61, cfg1);
+        printf("Settings: ADD:%X IRQ:%d DMA:%d WSS:%X", sb_port, sb_irq, sb_dma, base);
+    }
+    if (mpu_port != 0) {
+        printf(" MPU:%X/I%d", mpu_port, mpu_irq);
+        hint_mpu = mpu_port;
+    }
+    printf(" JOY:%X", joy_port);
+    if (cfg2 & 3) {
+        printf(" CD:%s/%X/I%d", cds[cfg2 & 3], 0x300 + (cfg3 >> 5) * 0x10, irqs[cfg3 & 7]);
+    }
+    puts(opt_xwss > 0 ? " [WSS mode]" : " [SB Mode]");
+    c1 = cmi8328_read(base, 0x61);
+    c2 = cmi8328_read(base, 0x62);
+    c3 = cmi8328_read(base, 0x63);
+    dlog("CMI8328: CFG1-3 %02X %02X %02X written, read %02X %02X %02X", cfg1, cfg2, cfg3, c1, c2,
+         c3);
+    if (c1 != cfg1 || c2 != cfg2 || c3 != cfg3) {
+        puts("The CMI8328 didn't keep its settings.");
+    }
+    if (!codec) {
+        printf("The codec at %X doesn't answer: mixer not set.\n", base + 4);
+    } else {
+        printf("Mixer [WAV:%d FM:%d LIN:%d CD:%d]\n", wave_vol, fm_vol, line_vol, cd_vol);
+    }
+    if (opt_xwss > 0) {
+        if (!u16) {
+            /* programs find a WSS codec through ULTRA16, which UNISOUND can't set for them */
+            printf("ULTRA16 is missing or not valid, so programs can't find the WSS codec.\n"
+                   "Add to AUTOEXEC.BAT: SET ULTRA16=%X,%d,%d,%d\n",
+                   base, wss_pdma, wss_irq, wss_rdma >= 0 ? wss_rdma : wss_pdma);
+        }
+    } else {
+        if (opt_log != 0) {
+            sb_dsp_reset(sb_port);
+        }
+        print_blaster_hint(sb_port, sb_irq, sb_dma, -1);
+    }
+    return 1;
 }
 
 /* Discard bytes waiting in the DSP read buffer at port (data-available is bit 7 of port + 0x0E),

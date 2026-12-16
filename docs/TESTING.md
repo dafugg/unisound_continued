@@ -507,6 +507,63 @@ DMA, 0Bh for IRQ 7, DMA 3) read 01h, DMA 0 and no IRQ. See
 The 82C929's WSS has no IRQ 5: `acermagic_s20` with `ULTRA16=530,1,5,1` gives `WSS:530 IRQ:7
 DMA:1` and the AUTOEXEC.BAT line, and WSSPLAY plays on IRQ 7, DMA 1.
 
+## `/NOPNP` and the C-Media CMI8328
+
+The CMI8328 (AudioExcel AV500, Zoltrix Audio Plus 3200) is jumpered to a WSS base of 530, E80,
+F40 or 604h, with a CS4231A at base + 4. Its three configuration registers, CFG1-CFG3 (61h-63h),
+are reached by writing 43h, 21h and the register number to base + 3; the value is then read at
+the base, or written to base + 3 (Linux `sound/isa/cmi8328.c`; Eric Voirin's CM8328 DOS tool,
+github.com/oerg866/cm8328, does the same). No C-Media data sheet was found. 86Box has no
+CMI8328, so `init_cmi8328` was only checked against a host-side model of the chip (the register
+encodings below) and, in 86Box, against the other cards that can sit at those bases.
+
+- CFG1: bit 0 SB off, bit 1 gameport (200h) on, bits 4:2 SB IRQ 3, 5, 7, 9, 10, 11, bits 6:5 SB
+  DMA none, 0, 1, 3, bit 7 SB at 240h.
+- CFG2: bits 1:0 CD-ROM interface (none, Panasonic, Sony/Mitsumi/Wearnes, IDE), bit 2 MPU-401
+  on, bits 4:3 its IRQ 3, 5, 7, 9, bits 7:5 its port 300, 310, 320, 330, 332, 334, 336.
+- CFG3: CD-ROM IRQ (bits 2:0, as CFG1), DMA (bits 4:3) and port (bits 7:5, 300-370h).
+- The WSS configuration register at the base (write only) takes the codec's IRQ (7, 9, 10, 11)
+  and DMA as on the 82C929, with bit 2 for a separate record DMA.
+
+The probe tries the four bases after the OPTi probes and before the non-PnP SB16 check. At each
+base it reads base to base + 3, skips a base that answers a WSS ID (04h, low 6 bits) at all four
+ports, reads CFG1 (FFh means no chip, as in Linux) and CFG3, and then writes CFG3 with bit 5
+toggled, reads it back, and writes the old value back; the chip is found only if CFG3 took both.
+That toggles the CD-ROM port (300h/310h) for a moment, also under `/R`, like the 82C928/82C929
+MC1 test. Every write goes to base + 3. If nothing is found and the base read like an AD1816's
+status register (bit 7 set, bit 6 clear), the two bytes of its current indirect register, read
+before any write, are written back, since the AD1816 commits each write to base + 3 there.
+
+Setup follows the order Voirin found in the official driver and MIX.COM: CFG1 with SB off, CFG2,
+CFG3, then CFG1 with SB on and off again (MIX.COM's step to reach the codec), the codec's mixer
+(AUX1 I2/I3 = CD, AUX2 I4/I5 = FM, as Linux names them, DAC I6/I7, line I18/I19 with MODE2 set
+for the moment), and then CFG1 written twice with SB on, or the WSS configuration register with
+`/XWSS`. CFG1-CFG3 are read back afterwards.
+
+Host-side model (the probe and setup compiled with a simulated CMI8328, 86Box's WSS and an
+AD1816 at 530h):
+
+| Case | Result |
+|---|---|
+| CMI8328 at 530h, CFG1 01h | found; `ADD:220 IRQ:5 DMA:1 WSS:530 MPU:330/I9 JOY:200`, CFG1-3 4A 7C 00 |
+| `A240 I10 D3 P300 U7 J0 C0` | CFG1-3 F4 14 00 |
+| `/XWSS`, `ULTRA16=530,1,10,0` | CFG1 03, WSS configuration 1Eh (IRQ 10, DMA 1/0) |
+| `/XWSS`, `ULTRA16=F40,3,5,0` | the jumpered 530h and IRQ 7 are used, with the `SET ULTRA16=530,3,7,0` line |
+| `/R`, CFG1-3 4A 7E 63 | `ADD:220 IRQ:5 DMA:1 WSS:530 MPU:330/I9 JOY:200 CD:Sony/330/I7 [SB Mode]` |
+| 86Box-style WSS | skipped, nothing written |
+| AD1816 | not found; its indirect register restored |
+
+86Box, the fix build against `main-925` with `UNISOUND`, then `PIO i 530 i 531 i 532 i 533`,
+`UNISOUND /NOPNP /LOG`, the same PIO reads, `WSSPLAY 530`, `DMAPLAY 220` and
+`UNISOUND /NOPNP /R`, on pnp2 and nopnp, with `wss`, `ad1816`, `azt2316a`, `azt2320`,
+`opti_82c931`, `ymf701`, `acermagic_s20`, `mirosound_pcm10`, `opti_82c930`, `cs4232` and
+`ymf719`: 138 of 154 outputs identical; the 16 others are the new `/LOG` lines. `wss` and
+`azt2316a` (which answer 04h at all four ports and, in 86Box, take a write to any of them as the
+WSS configuration) are skipped; the AD1816's index and register read the same after the probe;
+the 82C929s and 82C930 are claimed by their own probes first. A first version without the WSS
+skip changed the configuration register of `wss` and `azt2316a` (WSSPLAY then played on IRQ 5,
+DMA 0, and the Aztech raised a stray IRQ).
+
 ## The non-PnP SB16 check and older DSPs
 
 On a real Sound Blaster Pro 2, fix-3's non-PnP SB16 check logged `SB16 220: E1 AA` on the first
