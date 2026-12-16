@@ -102,6 +102,10 @@ A few card IDs and the options `/XSLAM` and `/XESSB` are experimental: see
 - **OPTi 82C929 (MAD16 Pro):** for example the Boca Research Sound Expression 4294 and SE1440.
   SB Pro mode, with the MPU-401 (BLASTER P and U); experimental, see
   [Wanted](#wanted-testers-and-pnp-dumps).
+- **Gallant SC-6000 and SC-6600** (CompuMedia ASC-9308 or ASC-9408 with an AD1848 or CS4231):
+  Audio Excel DSP 16, Audio Excel DSP 16 II/III, Zoltrix AV302, and probably the SC-7000. SB Pro
+  mode, or WSS mode with `/XWSS`; untested, see
+  [Gallant SC-6000 and SC-6600](#gallant-sc-6000-and-sc-6600).
 
 On the OPTi 82C928, 82C929 and 82C930, `/NOPNP /XWSS` sets up Windows Sound System mode instead of
 SB Pro mode, as OPTi's own SNDINIT does; OPTi's documentation treats them as one mode at a time.
@@ -136,6 +140,51 @@ UNISOUND uses 240, DMA 3 and 3, IRQ 11. Limitations:
 
 This list comes from the source and hasn't been checked on a real card; see
 [Wanted](#wanted-testers-and-pnp-dumps).
+
+#### Gallant SC-6000 and SC-6600
+
+No data sheet was found. The setup follows Linux's `sound/isa/sc6000.c`, whose author tested it on
+an SC-6000 and an SC-7000, and `sound/oss/aedsp16.c` (OSS; SC-6000, and SC-6600 with a tester's
+help) where `sc6000.c` has nothing. 86Box doesn't emulate these cards, so none of this has run on
+one.
+
+- The card is an SB Pro whose DSP, at 220h or 240h, also takes its configuration commands.
+  `/NOPNP` looks for it after the ES688/ES1688 and OPTi probes and before the SB16 one, with a DSP
+  reset and the DSP copyright command (E3h) at 220h and 240h, which must answer `SC-` and a digit
+  (both drivers' cards answer `SC-6000`). A Creative SB16 answers E3h with its own copyright;
+  older Creative DSPs and ESS chips don't answer it. Only then are the card's own commands sent.
+- IRQ 5, 7, 9, 10 or 11, DMA 0, 1 or 3, and the MPU-401 IRQ 5, 7, 9 or 10 (`U`; without it the
+  MPU-401 gets no IRQ, as in both drivers) are set on both models.
+- On the SC-6000 the SB, WSS and MPU-401 bases and the gameport are jumpers. The SC-6600 (told
+  apart as `sc6000.c` does: it answers DSP command 5Ch) also gets the SB base (BLASTER `A220` or
+  `A240`; without BLASTER the base stays where the card was found), the WSS base (`ULTRA16`, 530
+  or E80), the MPU-401 base (`P300`-`P330`, `P0` off) and the gameport (`J0` off).
+- On the SC-6600, `C0` turns the IDE port off and any other `C` on; its base can't be chosen.
+  Without `C` it is left as the card reports it.
+- `/XWSS` sets WSS mode: the WSS base, IRQ and DMA come from `ULTRA16`, or from BLASTER I and D
+  without it (the card has one IRQ and one DMA). The codec's AUX1 (FM), AUX2 (CD) and DAC volumes
+  are set. A DSP reset is said to return the card to SB Pro mode (`aedsp16.c`), and `/NOPNP`'s ESS
+  probe resets every DSP at 220h-260h, so a later `/NOPNP` (even with `/R`) may undo WSS mode.
+- `/R` names the card and its DSP version. Only the SC-6600 has a configuration read (58h, from
+  `aedsp16.c`), which gives the bases, gameport and IDE but not the IRQ and DMA; the raw bytes are
+  printed too.
+
+Where the two drivers disagree, UNISOUND follows `sc6000.c`, the later one, tested on an SC-7000:
+
+| | `sc6000.c` (used) | `aedsp16.c` |
+|---|---|---|
+| hardware configuration byte 0, bit 1 | set: gameport off | set: gameport on |
+| byte 0, fixed bit | 40h | 20h |
+| byte 1 | bit 7 WSS on, bit 6 IDE on, bit 5 MPU-401 on | bit 6 always set, bit 7 clear, bit 5 CD-ROM, bits 4-0 the CD-ROM base |
+| SC-6600 sequence | 5Ch (read), 6Ch 5Ch c0 c1 C5h, 88h, 50h, reset, 60h 02h, reset, 88h, 50h | 50h 0Ah, 58h, 6Ch 5Ch c0 c1 C5h, 66h (CD-ROM), 58h, 52h, 88h, 50h, 60h, 6Eh, the hardware write again, 5Ch |
+
+UNISOUND also reads the configuration with 58h first, only to keep the IDE bit. `aedsp16.c`
+never tells the models apart (a build option chooses), and its MPU-401 IRQ lookup compares the
+wrong field, so it never set one. Neither driver moves the base: UNISOUND does it only for a
+BLASTER A that differs, then resets the DSP at the new base and, if nothing answers there, writes
+the old base back. Testers: please send the output of `UNISOUND /NOPNP /LOG` and
+`UNISOUND /NOPNP /R /LOG`, and say whether DMAPLAY (SB mode) and WSSPLAY (`/XWSS`) play, and
+whether the gameport and the IDE port follow `J0` and `C0`.
 
 ## Planned: CD-ROM interfaces
 
@@ -230,6 +279,7 @@ If you have one of these cards, please open a GitHub issue with:
 | ESS1878, ESS1879 | ESS ES1878 / ES1879 | ES1869 | ESS's data sheets give them the ES1869's layout and bypass key; 86Box ES1869 with each chip's internal PnP ROM from its data sheet |
 | ESS0100, ESS0102 | ESS ES688/ES1688 PnP cards | ES968 layout (SB and FM on LD0), MPU-401 on LD1 with its own IRQ, game port LD2, IDE LD3 | only 86Box's `ess_ess0100_pnp` and `ess_ess0102_pnp`, whose PnP data is a reconstruction, not a dump from a real card. A `UNISOUND /LOG` from a real card, and whether sound, FM and MIDI work, would settle it |
 | none (`/NOPNP`) | OPTi 82C929 (MAD16 Pro): Boca Research Sound Expression 4294 and SE1440, miro PCM10, Acer Magic S20 | OPTi 82C929, SB Pro or WSS (`/XWSS`, `ULTRA16`) | its data sheet; 86Box `acermagic_s20` and `mirosound_pcm10`, where it leaves the same registers as OPTi's own SNDINIT; on real hardware a Boca Research SE1440 (82C929), a NewCom High Fidelity 16i and a Turtle Beach Monte Carlo (both 82C929A) work in SB mode, and the Monte Carlo also in WSS mode (`/XWSS`). WSS reports from other cards are still wanted |
+| none (`/NOPNP`) | Gallant SC-6000 (Audio Excel DSP 16, Zoltrix AV302) and SC-6600 (Audio Excel DSP 16 II/III), probably SC-7000 | Gallant: SB Pro, or WSS (`/XWSS`, `ULTRA16`) | Linux sound/isa/sc6000.c and sound/oss/aedsp16.c only; 86Box has no such card. See [Gallant SC-6000 and SC-6600](#gallant-sc-6000-and-sc-6600) |
 
 ### Held back: need a PnP dump first
 
@@ -353,7 +403,8 @@ itself as an ES1869.
   hex and which logical device it uses for what, and after the setup each configured logical
   device's registers 30h, 60h-65h and 70h-75h read back;
 - the WSS codec's registers I0-I31 on Crystal, Yamaha, OPTi and GUS PnP cards;
-- with `/NOPNP`: the OPTi 82C924/925, 82C930 and 82C928 probes' reads; the SB16 reply at each
+- with `/NOPNP`: the OPTi 82C924/925, 82C930 and 82C928 probes' reads; the E3h reply at 220h
+  and 240h, and on a Gallant card each step of its setup; the SB16 reply at each
   base; and for the ES688/ES1688, for each base tried, 2xEh/2xAh before anything, the reset byte
   and how long it took, the bytes flushed and the E7h reply, then B1h/B2h before and after, the
   bytes written, mixer 40h before and after, and which IRQ an F2h interrupt arrived on (the test

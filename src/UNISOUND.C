@@ -476,6 +476,7 @@ int init_opti928(void);
 void probe_opti_ctl(void);
 int init_opti930(void);
 int init_es688(void);
+int init_sc6000(void);
 int init_nonpnp_fallback(void);
 void sb_dsp_flush(int port);
 int opt_value(char *s);
@@ -771,7 +772,7 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929), init_sc6000 (Gallant) and init_nonpnp_sb16 in turn.
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -833,7 +834,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
         return 0;
     }
     if (nopnp_mode == 1) {
-        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
+        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 && init_sc6000() == 0 &&
             init_nonpnp_sb16() == 0) {
             puts("No card detected");
             no_card_hint();
@@ -3754,7 +3755,7 @@ void sb_print_dsp_ver(int port)
    it leaves the card alone, since a jumpered card can't be disabled.
    If no SB16 answers but an older DSP (1.xx-3.xx) does, says that an SB-compatible card there is
    already active and that a jumpered Creative SB or SB Pro needs no setup (except with /CS), and
-   after a PnP scan that ES688/ES1688 and OPTi chips need /NOPNP. It isn't counted as found: a
+   after a PnP scan that ES688/ES1688, OPTi and Gallant chips need /NOPNP. It isn't counted as found: a
    card set up by the BIOS, a driver or an earlier run answers the same way, so the caller's hint
    still follows.
    Returns 1 if a card was found, else 0. */
@@ -3899,7 +3900,7 @@ int init_nonpnp_sb16(void)
                "A jumpered Creative SB or SB Pro needs no setup; other cards may need options.",
                nopnp_mode == 1 ? "" : "\n", old_maj, old_min, old_port);
         if (nopnp_mode == 0) {
-            printf("\nESS ES688/ES1688 or OPTi chip? Try /NOPNP.");
+            printf("\nESS ES688/ES1688, OPTi or Gallant SC-6000 chip? Try /NOPNP.");
         }
         /* configure_pnp ends the line itself after a plain PnP scan */
         if (nopnp_mode != 0 || opt_log != 0) {
@@ -5960,7 +5961,7 @@ int init_nonpnp_fallback(void)
 {
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
+        if (init_es688() || init_opti930() || init_opti928() || init_sc6000()) {
             return 1;
         }
     }
@@ -6605,4 +6606,328 @@ int init_es688(void)
         }
     }
     return 0;
+}
+
+/* Gallant SC-6000/SC-6600: wait up to 10 ms for a byte from the DSP at port and return it, or -1
+   if none comes. The card's replies have no length, so a timeout ends them (Linux
+   sound/isa/sc6000.c and sound/oss/aedsp16.c read them the same way). */
+int sc_read(int port)
+{
+    int i;
+    for (i = 0; i < 10; i++) {
+        if (inportb(port + 0xe) & 0x80) {
+            return inportb(port + 0xa);
+        }
+        delay(1);
+    }
+    return -1;
+}
+
+/* Gallant SC-6000/SC-6600: reset the DSP at port with 1 to the reset port, as both Linux drivers
+   do, and return 1 if it answers AAh. */
+int sc_reset(int port)
+{
+    outportb(port + 6, 1);
+    delay(1);
+    outportb(port + 6, 0);
+    return sc_read(port) == 0xaa;
+}
+
+/* Gallant SC-6000/SC-6600: send DSP command 88h until the card answers (at most 11 times), then
+   50h and the soft configuration cfg (IRQ, DMA, MPU-401 IRQ), as Linux sound/isa/sc6000.c's
+   sc6000_setup_board does. Returns 1 if 88h was answered. */
+int sc_setup(int port, unsigned char cfg)
+{
+    int i;
+    int b = -1;
+    for (i = 0; i < 11 && b < 0; i++) {
+        sb_dsp_write(port, 0x88);
+        b = sc_read(port);
+    }
+    sb_dsp_write(port, 0x50);
+    sb_dsp_write(port, cfg);
+    dlog("SC: 88 %02X after %d, 50 %02X", b & 0xff, i, cfg);
+    return b >= 0;
+}
+
+/* /NOPNP: detect and configure a Gallant SC-6000 (CompuMedia ASC-9308 and an AD1848: Audio
+   Excel DSP 16, Zoltrix AV302) or SC-6600 (ASC-9408 and a CS4231; Audio Excel DSP 16 II/III,
+   SC-7000). There is no data sheet; this follows Linux sound/isa/sc6000.c (tested by its author
+   on an SC-6000 and an SC-7000) and, where that has nothing, sound/oss/aedsp16.c.
+   The card is an SB Pro whose DSP at 220h or 240h also takes its configuration commands. It is
+   found by its DSP copyright string (command E3h), "SC-6000" on both drivers' cards; anything
+   starting "SC-" and a digit is taken, for the later models. Before that only a DSP reset and
+   E3h go to a port: a Creative SB16 answers E3h with its own copyright, older Creative DSPs and
+   ESS chips don't answer it (86Box src/sound/snd_sb_dsp.c, from real ES688/ES1688 cards), and
+   the ES688/ES1688 and OPTi probes run before this one. Only then are the card's own commands
+   sent.
+   Soft configuration (50h, both drivers): IRQ in bits 5:3 (1-5 = 7, 9, 10, 11, 5), DMA in bits
+   1:0 (1-3 = 0, 1, 3), MPU-401 IRQ in bits 7:6 with bit 2 set (0-3 = 5, 7, 9, 10; none without
+   U). The SC-6000's bases are jumpers. The SC-6600 (sc6000.c: the card answers 5Ch) takes a
+   hardware configuration with 6Ch 5Ch c0 c1 C5h: c0 bit 0 base 240h, bit 1 joystick off, bits
+   3:2 MPU-401 base 300h-330h, bit 4 WSS base E80h, bit 6 set; c1 bit 5 MPU-401 on, bit 6 IDE on,
+   bit 7 WSS on. aedsp16.c reads it with 58h and gives bit 1 and c1 other meanings (see
+   README.md); sc6000.c's is used. WSS mode (/XWSS) is DSP command 8Ch, 50h again, and the IRQ
+   and DMA bits written to the WSS base; a DSP reset leaves it (aedsp16.c), so it comes last.
+   Untested: 86Box has no SC-6000. Returns 1 if the card was found, else 0. */
+int init_sc6000(void)
+{
+    char name[16];
+    int port;
+    int n;
+    int c;
+    int maj;
+    int min;
+    int base;
+    int newdsp;
+    int hw[3] = {0, 0, 0};
+    int wirq;
+    int wdma;
+    int wrdma = -1;
+    int u16;
+    unsigned char mss;
+    unsigned char cfg;
+    unsigned char c0 = 0x40;
+    unsigned char c1 = 0x80;
+    for (port = 0x220; port <= 0x240; port += 0x20) {
+        name[0] = 0;
+        if (sc_reset(port)) {
+            sb_dsp_flush(port);
+            sb_dsp_write(port, 0xe3);
+            for (n = 0; n < 15 && (c = sc_read(port)) > 0; n++) {
+                name[n] = c >= ' ' && c < 0x7f ? c : '.';
+            }
+            while (n > 0 && name[n - 1] == ' ') {
+                n--;
+            }
+            name[n] = 0;
+        }
+        dlog("SC-6000 %X: E3 \"%s\"", port, name);
+        if (memcmp(name, "SC-", 3) == 0 && isdigit(name[3])) {
+            break;
+        }
+    }
+    if (port > 0x240) {
+        return 0;
+    }
+    sb_dsp_flush(port);
+    sb_dsp_write(port, 0xe1);
+    maj = sc_read(port);
+    min = sc_read(port);
+    printf("Card detected: Gallant %s at [%xh] DSP: v%d.%02d\n", name, port, maj, min);
+    if (opt_read != 0) {
+        /* /R: 58h (aedsp16.c's hardware configuration read) answers c0, c1 and a third byte on
+           the SC-6600; decode them as the setup below writes them. The soft configuration (IRQ,
+           DMA) has no read command, and the SC-6000's bases are jumpers */
+        sb_dsp_write(port, 0x58);
+        for (n = 0; n < 3 && (hw[n] = sc_read(port)) >= 0; n++) {
+        }
+        puts("Reading card current settings...");
+        if (n < 3) {
+            puts("No hardware configuration to read (SC-6000: set by jumpers).\n"
+                 "The IRQ and DMA can't be read back.");
+            return 1;
+        }
+        printf("Settings: ADD:%X WSS:%X", hw[0] & 1 ? 0x240 : 0x220, hw[0] & 0x10 ? 0xe80 : 0x530);
+        if (hw[1] & 0x20) {
+            printf(" MPU:%X", 0x300 + ((hw[0] & 0xc) << 2));
+        }
+        printf(" JOY:%X%s\n", hw[0] & 2 ? 0 : 0x201, hw[1] & 0x40 ? " IDE:on" : "");
+        printf("Hardware configuration %02X %02X %02X; the IRQ and DMA can't be read back.\n",
+               hw[0], hw[1], hw[2]);
+        return 1;
+    }
+    n = parse_blaster();
+    puts(n ? "Loading BLASTER values..." : "Loading default values...");
+    /* The SC-6600's base moves only to a BLASTER A of 220 or 240 */
+    base = n && (sb_port == 0x220 || sb_port == 0x240) ? sb_port : port;
+    /* In WSS mode the one IRQ and DMA the card has come from ULTRA16, if it gives them */
+    wss_port = 0x530;
+    wirq = sb_irq;
+    wdma = sb_dma;
+    u16 = parse_ultra16(&wss_port, &wdma, &wirq, &wrdma);
+    if (wss_port != 0xe80) {
+        wss_port = 0x530;
+    }
+    if (opt_xwss > 0) {
+        sb_irq = wirq;
+        sb_dma = wdma;
+    }
+    switch (sb_irq) {
+        case 7:
+            mss = 8;
+            break;
+        case 2:
+        case 9:
+            sb_irq = 9;
+            mss = 0x10;
+            break;
+        case 10:
+            mss = 0x18;
+            break;
+        case 11:
+            mss = 0x20;
+            break;
+        default:
+            sb_irq = 5;
+            mss = 0x28;
+    }
+    switch (sb_dma) {
+        case 0:
+            mss |= 1;
+            break;
+        case 3:
+            mss |= 3;
+            break;
+        default:
+            sb_dma = 1;
+            mss |= 2;
+    }
+    cfg = mss;
+    if (mpu_port != 0) {
+        switch (mpu_irq) {
+            case 5:
+                cfg |= 4;
+                break;
+            case 7:
+                cfg |= 0x44;
+                break;
+            case 2:
+            case 9:
+                mpu_irq = 9;
+                cfg |= 0x84;
+                break;
+            case 10:
+                cfg |= 0xc4;
+                break;
+            default:
+                mpu_irq = -1; /* no MPU-401 IRQ, the default of both drivers */
+        }
+    }
+    sb_dsp_flush(port);
+    sb_dsp_write(port, 0x5c);
+    n = sc_read(port);
+    newdsp = n >= 0;
+    dlog("SC: 5C %02X", n & 0xff);
+    if (newdsp) {
+        /* SC-6600: keep the IDE enable as it was, unless C is given; the IDE base can't be
+           chosen */
+        sb_dsp_flush(port);
+        sb_dsp_write(port, 0x58);
+        for (n = 0; n < 3 && (hw[n] = sc_read(port)) >= 0; n++) {
+        }
+        dlog("SC: 58 %d bytes %02X %02X", n, hw[0] & 0xff, hw[1] & 0xff);
+        if (n == 3) {
+            c1 |= hw[1] & 0x40;
+        }
+        if (ide_given != 0) {
+            c1 = ide_port != 0 ? c1 | 0x40 : c1 & ~0x40;
+        }
+        switch (mpu_port) {
+            case 0:
+                break;
+            case 0x300:
+            case 0x310:
+            case 0x320:
+                c0 |= (mpu_port & 0x30) >> 2;
+                c1 |= 0x20;
+                break;
+            default:
+                mpu_port = 0x330;
+                c0 |= 0xc;
+                c1 |= 0x20;
+        }
+        if (joy_port == 0) {
+            c0 |= 2;
+        } else {
+            joy_port = 0x201;
+        }
+        if (wss_port == 0xe80) {
+            c0 |= 0x10;
+        }
+        for (;;) {
+            c0 = base == 0x240 ? c0 | 1 : c0 & ~1;
+            sb_dsp_write(port, 0x6c);
+            sb_dsp_write(port, 0x5c);
+            sb_dsp_write(port, c0);
+            sb_dsp_write(port, c1);
+            sb_dsp_write(port, 0xc5);
+            dlog("SC: 6C 5C %02X %02X C5 at %X", c0, c1, port);
+            if (base == port) {
+                break;
+            }
+            if (sc_reset(base)) {
+                port = base;
+                break;
+            }
+            printf("No answer at %Xh after the move, so the card stays at %Xh.\n", base, port);
+            base = port;
+        }
+    }
+    sb_port = port;
+    if (!sc_setup(port, cfg)) {
+        puts("The card doesn't answer its setup command (88h).");
+        return 1;
+    }
+    sc_reset(port);
+    if (newdsp) {
+        sb_dsp_write(port, 0x60);
+        sb_dsp_write(port, 2);
+        sc_reset(port);
+    }
+    sc_setup(port, cfg);
+    if (opt_xwss > 0) {
+        sb_dsp_write(port, 0x8c);
+        delay(10);
+        sb_dsp_write(port, 0x50);
+        sb_dsp_write(port, cfg);
+        outportb(wss_port, mss);
+        printf("Settings: WSS:%X IRQ:%d DMA:%d", wss_port, sb_irq, sb_dma);
+    } else {
+        printf("Settings: ADD:%X IRQ:%d DMA:%d", port, sb_irq, sb_dma);
+    }
+    if (newdsp && mpu_port != 0) {
+        printf(" MPU:%X", mpu_port);
+        hint_mpu = mpu_port;
+    }
+    if (mpu_irq > 0) {
+        printf(newdsp && mpu_port != 0 ? "/I%d" : " MPU IRQ:%d", mpu_irq);
+    }
+    if (newdsp) {
+        printf(" JOY:%X%s", joy_port, c1 & 0x40 ? " IDE:on" : "");
+    }
+    if (opt_xwss > 0) {
+        puts(" [WSS mode]");
+        if (!u16) {
+            printf("ULTRA16 is missing or not valid, so programs can't find the WSS codec.\n"
+                   "Add to AUTOEXEC.BAT: SET ULTRA16=%X,%d,%d,%d\n",
+                   wss_port, sb_dma, sb_irq, sb_dma);
+        }
+        /* The codec's AUX1 is FM and AUX2 CD (Linux sc6000.c's mixer names); I2-I7 as on the
+           OPTi cards: attenuation, bit 7 mute */
+        for (n = 0; n < 100 && (inportb(wss_port + 4) & 0x80); n++) {
+            delay(1);
+        }
+        if (inportb(wss_port + 4) == 0xff) {
+            printf("No WSS codec answers at %Xh%s.\n", wss_port,
+                   newdsp ? "" : ": check the card's WSS jumper and ULTRA16");
+        } else {
+            idx45_write(wss_port, 2, fm_vol > 0 ? (100 - fm_vol) * 31 / 97 : 0x80);
+            idx45_write(wss_port, 3, fm_vol > 0 ? (100 - fm_vol) * 31 / 97 : 0x80);
+            idx45_write(wss_port, 4, cd_vol > 0 ? (100 - cd_vol) * 31 / 97 : 0x80);
+            idx45_write(wss_port, 5, cd_vol > 0 ? (100 - cd_vol) * 31 / 97 : 0x80);
+            idx45_write(wss_port, 6, wave_vol > 0 ? (100 - wave_vol) * 63 / 97 : 0x80);
+            idx45_write(wss_port, 7, wave_vol > 0 ? (100 - wave_vol) * 63 / 97 : 0x80);
+            printf("Mixer [WAV:%d FM:%d CD:%d]\n", wave_vol, fm_vol, cd_vol);
+            if (opt_log != 0) {
+                log_codec(wss_port + 4);
+            }
+        }
+        return 1;
+    }
+    puts(" [SB Mode]");
+    sbpro_mixer_set();
+    print_mixer("Gallant", -1, -1);
+    print_blaster_hint(port, sb_irq, sb_dma, -1);
+    return 1;
 }
