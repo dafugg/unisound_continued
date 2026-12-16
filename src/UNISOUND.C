@@ -476,6 +476,9 @@ int init_opti928(void);
 void probe_opti_ctl(void);
 int init_opti930(void);
 int init_es688(void);
+unsigned char ymf701_reg(unsigned char idx, int write, unsigned char val);
+int ymf701_code(int v, int *tab, int n);
+int init_ymf701(void);
 int init_nonpnp_fallback(void);
 void sb_dsp_flush(int port);
 int opt_value(char *s);
@@ -771,7 +774,7 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929), init_ymf701 and init_nonpnp_sb16 in turn.
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -833,7 +836,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
         return 0;
     }
     if (nopnp_mode == 1) {
-        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
+        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 && init_ymf701() == 0 &&
             init_nonpnp_sb16() == 0) {
             puts("No card detected");
             no_card_hint();
@@ -3754,9 +3757,9 @@ void sb_print_dsp_ver(int port)
    it leaves the card alone, since a jumpered card can't be disabled.
    If no SB16 answers but an older DSP (1.xx-3.xx) does, says that an SB-compatible card there is
    already active and that a jumpered Creative SB or SB Pro needs no setup (except with /CS), and
-   after a PnP scan that ES688/ES1688 and OPTi chips need /NOPNP. It isn't counted as found: a
-   card set up by the BIOS, a driver or an earlier run answers the same way, so the caller's hint
-   still follows.
+   after a PnP scan that ES688/ES1688, OPTi and YMF701 chips need /NOPNP. It isn't counted as found:
+   a card set up by the BIOS, a driver or an earlier run answers the same way, so the caller's
+   hint still follows.
    Returns 1 if a card was found, else 0. */
 int init_nonpnp_sb16(void)
 {
@@ -3899,7 +3902,7 @@ int init_nonpnp_sb16(void)
                "A jumpered Creative SB or SB Pro needs no setup; other cards may need options.",
                nopnp_mode == 1 ? "" : "\n", old_maj, old_min, old_port);
         if (nopnp_mode == 0) {
-            printf("\nESS ES688/ES1688 or OPTi chip? Try /NOPNP.");
+            printf("\nESS ES688/ES1688, OPTi or Yamaha YMF701 chip? Try /NOPNP.");
         }
         /* configure_pnp ends the line itself after a plain PnP scan */
         if (nopnp_mode != 0 || opt_log != 0) {
@@ -5960,7 +5963,7 @@ int init_nonpnp_fallback(void)
 {
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
+        if (init_es688() || init_opti930() || init_opti928() || init_ymf701()) {
             return 1;
         }
     }
@@ -6194,6 +6197,189 @@ int init_opti930(void)
         return 1;
     }
     return 0;
+}
+
+/* Read (write 0) or write (write 1) control register idx of a Yamaha YMF701 (OPL3-SA). Every
+   access is unlocked by writing the password 1Dh to F86h, then the index to F86h; the data is at
+   F87h, and after it the chip locks again (Linux 2.4 OSS drivers/sound/opl3sa.c; 86Box
+   src/sound/snd_ymf701.c). Returns the value read, or val. */
+unsigned char ymf701_reg(unsigned char idx, int write, unsigned char val)
+{
+    disable();
+    outportb(0xf86, 0x1d);
+    outportb(0xf86, idx);
+    if (write) {
+        outportb(0xf87, val);
+    } else {
+        val = inportb(0xf87);
+    }
+    enable();
+    return val;
+}
+
+/* Index of value v in tab[1..n-1], or 0 if it isn't there (0 is "none" in the YMF701 fields). */
+int ymf701_code(int v, int *tab, int n)
+{
+    int i;
+    for (i = 1; i < n; i++) {
+        if (tab[i] == v) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* /NOPNP: detect and configure a non-PnP Yamaha YMF701 (OPL3-SA), mostly found on motherboards
+   (HP, Intel TC430HX, Sony, Micronics), in place of Yamaha's SETUPSA (not examined). Registers
+   (OSS opl3sa.c and 86Box snd_ymf701.c; Yamaha's YMF701 product sheet of October 1995 has no
+   register map, only the pins: IRQ 5, 7, 9, 10, 11, DMA 0, 1, 3, and "all registers are
+   readable"):
+   1  WSS: bit 5 on, bits 4:3 base 530/E80/F40/604, bit 2 set (OSS writes 24h)
+   2  SB: bit 5 base 240 (else 220), bits 4:2 IRQ none/5/7/9/10/11, bits 1:0 DMA none/0/1/3;
+      bit 6 is set by the Intel TC430HX BIOS (46h, 86Box), and is kept set
+   3  MPU-401 bit 7 on, bits 6:5 base 330/332/334/300, bits 4:2 IRQ none/5/7/9/10; OPL3 bit 1
+      on (388h and the SB base), gameport bit 0 on (200h)
+   4  version, bits 7:5 are 0 or 1
+   Identified with reads, as OSS does: register 1 through the password must differ from F87h
+   read right after without it (the chip has locked again), and register 4 bits 7:5 must be 0 or
+   1. The password and index go to F86h (386h on a card that decodes only 10 address bits),
+   where no other chip UNISOUND supports has a register.
+   The WSS codec's IRQ and DMA go in the configuration register at the WSS base, as on
+   Microsoft's WSS (OSS sets it up with its ad1848 driver). Settings: SB from A, I and D, WSS
+   from W (W0 off), Q (IRQ) and K (DMA), MPU-401 from P (P0 off) and U, gameport J (J0 off) and
+   OPL3 F (F0 off). Without Q or K the WSS gets IRQ 11 and DMA 0, or 10 and 3 if the SB has
+   them; without U the MPU-401 gets IRQ 9, or 10. SB and WSS both stay on, as the BIOS leaves
+   them. /D turns registers 1-3 off (0). 86Box ignores the WSS, MPU-401 and OPL3 enable
+   bits; they follow OSS.
+   Returns 1 if the chip was found, else 0. */
+int init_ymf701(void)
+{
+    static int irqs[8] = {0, 5, 7, 9, 10, 11, 0, 0};  /* registers 2 and 3 IRQ codes */
+    static int wirqs[8] = {0, 7, 9, 10, 11, 0, 0, 0}; /* WSS configuration register IRQ codes */
+    static int dmas[4] = {4, 0, 1, 3};                /* DMA codes, 4 = none */
+    static int wsss[4] = {0x530, 0xe80, 0xf40, 0x604};
+    static int mpus[4] = {0x330, 0x332, 0x334, 0x300};
+    unsigned char r1 = ymf701_reg(1, 0, 0);
+    unsigned char raw = inportb(0xf87);
+    unsigned char r2 = ymf701_reg(2, 0, 0);
+    unsigned char r3 = ymf701_reg(3, 0, 0);
+    unsigned char r4 = ymf701_reg(4, 0, 0);
+    unsigned char w = 0; /* WSS configuration register */
+    int wirq;
+    int wdma;
+    dlog("YMF701: r1 %02X (F87 %02X) r2 %02X r3 %02X r4 %02X", r1, raw, r2, r3, r4);
+    if (r1 == raw || (r4 >> 5) > 1) {
+        return 0;
+    }
+    puts("Card detected: Yamaha YMF701 (OPL3-SA)");
+    if (opt_disable != 0 && opt_read == 0) {
+        /* /D: registers 1-3 to 0, as OSS opl3sa.c writes them on every load before it sets up WSS
+           and the MPU-401 again; so 0 is known to be safe on real chips, and register 2 bit 6 is
+           cleared too. A later /NOPNP sets it again */
+        ymf701_reg(1, 1, 0);
+        ymf701_reg(2, 1, 0);
+        ymf701_reg(3, 1, 0);
+        r1 = ymf701_reg(1, 0, 0);
+        r2 = ymf701_reg(2, 0, 0);
+        r3 = ymf701_reg(3, 0, 0);
+    } else if (opt_read == 0) {
+        puts(parse_blaster() ? "Loading BLASTER values..." : "Loading default values...");
+        wirq = irq2;
+        wdma = wss_dma_set ? wss_dma : -1;
+        if (!ymf701_code(sb_irq, irqs, 6)) {
+            sb_irq = 5;
+        }
+        if (!ymf701_code(sb_dma, dmas, 4)) {
+            sb_dma = 1;
+        }
+        if (sb_port != 0x240) {
+            sb_port = 0x220;
+        }
+        r2 = (r2 & 0x80) | 0x40 | (sb_port == 0x240 ? 0x20 : 0) |
+             ymf701_code(sb_irq, irqs, 6) << 2 | ymf701_code(sb_dma, dmas, 4);
+        if (!ymf701_code(wirq, wirqs, 5)) {
+            wirq = sb_irq != 11 ? 11 : 10;
+        }
+        if (!ymf701_code(wdma, dmas, 4)) {
+            wdma = sb_dma != 0 ? 0 : 3;
+        }
+        if (wss_port != 0 && !ymf701_code(wss_port, wsss, 4) && wss_port != 0x530) {
+            wss_port = 0x530;
+        }
+        r1 = wss_port == 0 ? 4 : 0x24 | ymf701_code(wss_port, wsss, 4) << 3;
+        w = ymf701_code(wirq, wirqs, 5) << 3 | ymf701_code(wdma, dmas, 4);
+        if (mpu_port != 0 && !ymf701_code(mpu_port, mpus, 4)) {
+            mpu_port = 0x330;
+        }
+        if (mpu_irq != 0 && !ymf701_code(mpu_irq, irqs, 5)) {
+            mpu_irq = sb_irq != 9 && wirq != 9 ? 9 : 10;
+        }
+        r3 = (mpu_port != 0 ? 0x80 | ymf701_code(mpu_port, mpus, 4) << 5 : 0) |
+             ymf701_code(mpu_irq, irqs, 5) << 2 | (opl_port != 0 ? 2 : 0) | (joy_port != 0);
+        ymf701_reg(2, 1, r2);
+        ymf701_reg(3, 1, r3);
+        ymf701_reg(1, 1, r1);
+        if (r1 & 0x20) {
+            outportb(wss_port, w);
+        }
+        delay(10);
+        sb_dsp_reset(sb_port);
+        dlog("YMF701: wrote r1 %02X r2 %02X r3 %02X, WSS %02X; read %02X %02X %02X", r1, r2, r3, w,
+             ymf701_reg(1, 0, 0), ymf701_reg(2, 0, 0), ymf701_reg(3, 0, 0));
+    } else {
+        puts("Reading card current settings...");
+        wss_port = wsss[(r1 >> 3) & 3];
+        w = inportb(wss_port);
+        mpu_port = mpus[(r3 >> 5) & 3];
+    }
+    /* a part that is off shows as 0, the SB when it has neither IRQ nor DMA */
+    if (r2 & 0x1f) {
+        printf("Settings: ADD:%X IRQ:%d DMA:%d", r2 & 0x20 ? 0x240 : 0x220, irqs[(r2 >> 2) & 7],
+               dmas[r2 & 3]);
+    } else {
+        printf("Settings: ADD:0");
+    }
+    if (r1 & 0x20) {
+        printf(" WSS:%X/I%d/D%d", wss_port, wirqs[(w >> 3) & 7], dmas[w & 3]);
+    } else {
+        printf(" WSS:0");
+    }
+    if (r3 & 0x80) {
+        printf(" MPU:%X/I%d", mpu_port, irqs[(r3 >> 2) & 7]);
+        hint_mpu = mpu_port;
+    } else {
+        printf(" MPU:0");
+    }
+    printf(" OPL:%X JOY:%X\n", r3 & 2 ? 0x388 : 0, r3 & 1 ? 0x200 : 0);
+    if (opt_disable != 0 && opt_read == 0) {
+        puts("Card disabled.");
+    }
+    if (opt_read != 0 || opt_disable != 0) {
+        return 1;
+    }
+    sbpro_mixer_set();
+    if (r1 & 0x20) {
+        /* the codec mixer as on the YMF715/718/719 (see configure_pnp): CD on AUX1, FM on AUX2,
+           line in at 12h/13h (OSS opl3sa.c routes them the same way) */
+        static unsigned char regs[4] = {4, 6, 0x12, 2};
+        unsigned char v[4];
+        int i;
+        v[0] = fm_reg > 0 ? (100 - fm_vol) * 0x1f / 0x61 : 0x88;
+        v[1] = wave_reg > 0 ? (100 - wave_vol) * 0x3f / 0x61 : 0x80;
+        v[2] = line_reg > 0 ? (100 - line_vol) * 0x1f / 0x61 : 0x88;
+        v[3] = cd_reg > 0 ? (100 - cd_vol) * 0x1f / 0x61 : 0x88;
+        idx01_write(wss_port + 4, 0xc, 0x40);
+        for (i = 0; i < 4; i++) {
+            idx01_write(wss_port + 4, regs[i], v[i]);
+            idx01_write(wss_port + 4, regs[i] + 1, v[i]);
+        }
+        if (opt_log != 0) {
+            log_codec(wss_port + 4);
+        }
+    }
+    print_mixer("OPL3-SA", -1, -1);
+    print_blaster_hint(sb_port, sb_irq, sb_dma, -1);
+    return 1;
 }
 
 /* Discard bytes waiting in the DSP read buffer at port (data-available is bit 7 of port + 0x0E),

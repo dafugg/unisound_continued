@@ -507,6 +507,44 @@ DMA, 0Bh for IRQ 7, DMA 3) read 01h, DMA 0 and no IRQ. See
 The 82C929's WSS has no IRQ 5: `acermagic_s20` with `ULTRA16=530,1,5,1` gives `WSS:530 IRQ:7
 DMA:1` and the AUTOEXEC.BAT line, and WSSPLAY plays on IRQ 7, DMA 1.
 
+## The Yamaha YMF701 (OPL3-SA) under `/NOPNP`
+
+The YMF701 is a non-PnP chip, mostly on motherboards. Yamaha's product sheet (October 1995) has
+no register map, so the layout comes from Linux 2.4's OSS `opl3sa.c` and 86Box's `ymf701`: each
+access to a control register writes the password 1Dh to F86h, then the index to F86h, then reads
+or writes F87h, after which the chip locks again. UNISOUND identifies it with reads only, as OSS
+does (register 1 through the password differs from F87h read without it; register 4 bits 7:5 are
+0 or 1), after the ESS and OPTi probes and before the non-PnP SB16 check, which would otherwise
+stop at its DSP 3.01. The WSS IRQ and DMA go in the WSS configuration register at the WSS base.
+
+86Box `ymf701`, the same on pnp2 and nopnp; DMAPLAY, WSSPLAY, MPUDET and OPLDET after each setup:
+
+| BLASTER | Settings line (setup and `/R`) | Test tools |
+|---|---|---|
+| none | `ADD:220 IRQ:5 DMA:1 WSS:530/I11/D0 MPU:330/I9 OPL:388 JOY:200` | DSP 3.01 on IRQ 5, DMA 1; WSS IRQ 11, DMA 0; MPU at 330h; OPL at 388h |
+| `A240 I7 D3 P300 U10 W604 Q9 K1 J0` | `ADD:240 IRQ:7 DMA:3 WSS:604/I9/D1 MPU:300/I10 OPL:388 JOY:0` | IRQ 7, DMA 3 at 240h; WSS at 604h IRQ 9, DMA 1; MPU at 300h |
+| `A220 I10 D0 P332 U7 WE80` | `ADD:220 IRQ:10 DMA:0 WSS:E80/I11/D3 MPU:332/I7 OPL:388 JOY:200` | IRQ 10, DMA 0; WSS at E80h IRQ 11, DMA 3; MPU at 332h |
+| `A220 I9 D1 WF40 Q10 K3 P0` | `ADD:220 IRQ:9 DMA:1 WSS:F40/I10/D3 MPU:0 OPL:388 JOY:200` | IRQ 9, DMA 1; WSS at F40h IRQ 10, DMA 3 |
+| `A220 I11 D0 P334 W0 F0` | `ADD:220 IRQ:11 DMA:0 WSS:0 MPU:334/I9 OPL:0 JOY:200` | DMA 0 used (DMAPLAY hooks no IRQ 11); MPU at 334h |
+
+`/NOPNP /D` writes 0 to registers 1-3, as OSS does on every load before it sets WSS and the
+MPU-401 up again, so 0 has been written on real chips; register 2 bit 6, which the TC430HX BIOS
+sets, is cleared too, and the next `/NOPNP` sets it again. On `ymf701` (pnp2 and nopnp), after
+`A220 I7 D3 P300 U10 W604 Q9 K1` and `/NOPNP`: `/NOPNP /D` prints `Settings: ADD:0 WSS:0 MPU:0
+OPL:0 JOY:0` and "Card disabled.", and `/R` reads the same. DMAPLAY 220 finds the DSP but no IRQ
+or DMA; WSSPLAY finds nothing at 604h, but the codec answers at 530h with its old IRQ 9 and DMA 1;
+MPUDET finds the MPU-401 at 330h and OPLDET the OPL3 at 388h. So 86Box really turns off only the
+SB IRQ and DMA and the game port; the WSS and MPU-401 fall back to base code 0 and stay on. A
+plain `/NOPNP` afterwards brings everything back (DMAPLAY IRQ 7 DMA 3, WSSPLAY 604h IRQ 9 DMA 1,
+MPU at 300h).
+
+86Box ignores the WSS, MPU-401 and OPL3 enable bits (register 1 bit 5, register 3 bits 7 and 1):
+after `W0`, `P0` or `F0` the codec, the MPU-401 at 330h and the OPL3 still answer, though `/R`
+reads the bits back as written. The game port bit is emulated. Before the change, `/NOPNP` on
+`ymf701` stopped at "SB-compatible DSP v3.01 at 220h" and "No card detected". On the other cards
+of the regression set, `/NOPNP /LOG` gains one line, `LOG: YMF701: r1 FF (F87 FF) r2 FF r3 FF r4
+FF`, and the older-DSP hint names the YMF701.
+
 ## The non-PnP SB16 check and older DSPs
 
 On a real Sound Blaster Pro 2, fix-3's non-PnP SB16 check logged `SB16 220: E1 AA` on the first
@@ -520,7 +558,8 @@ fix-3 also suggested `/XSLAM` and `/XESSB` whenever no SB16 answered, which sent
 owner to `/XSLAM`. With no BLASTER, `UNISOUND` on `sb1.5`, `sb2.0`, `sbprov1` and `sbprov2` now
 reads DSP 2.00, 2.01, 3.00 and 3.02 and prints, for example, "SB-compatible DSP v3.02 at 220h: a
 card there is already active.", "A jumpered Creative SB or SB Pro needs no setup; other cards may
-need options." and "ESS ES688/ES1688 or OPTi chip? Try /NOPNP." before the hint; with `/NOPNP`
+need options." and "ESS ES688/ES1688 or OPTi chip? Try /NOPNP." (since the YMF701 support,
+"ESS ES688/ES1688, OPTi or Yamaha YMF701 chip? Try /NOPNP.") before the hint; with `/NOPNP`
 only the first two lines. The version is the one the DSP returned. (Up to fix-4-rc6 the first
 line read "SB DSP v3.02 at 220h: a Creative SB or SB Pro has jumpers and needs no setup.", which
 was misleading for an ES1869 that an earlier run had set up and that answered v3.01 under
