@@ -183,6 +183,7 @@ in the VM; TRACEPNP with TASM and `TLINK /t`):
   return from INT 21h with `RETF 2` and lose the trap flag, it puts an `INT 3` after each `INT`
   instruction to resume tracing. `tools/pnpdecode.py` turns the log into the PnP register writes.
   86Box's ESS cards have no handler for register 28h, so this is how bug 15 was checked.
+- **JAZZPLAY** plays an 8-bit and a 16-bit block through a Media Vision Jazz16 (MVD1216; see below).
 - **DMAPLAY** and **WSSPLAY** play one DMA block through the SB DSP or the WSS codec, with
   handlers on several IRQs and several DMA channels programmed, and report which ones the card
   used. **OPLDET** runs the AdLib timer test at a list of bases. **SBST** plays SB Pro stereo or
@@ -507,6 +508,43 @@ DMA, 0Bh for IRQ 7, DMA 3) read 01h, DMA 0 and no IRQ. See
 The 82C929's WSS has no IRQ 5: `acermagic_s20` with `ULTRA16=530,1,5,1` gives `WSS:530 IRQ:7
 DMA:1` and the AUTOEXEC.BAT line, and WSSPLAY plays on IRQ 7, DMA 1.
 
+## `/NOPNP` and the Media Vision Jazz16 (MVD1216)
+
+The Jazz16 (MVD1216) has no PnP and no readable configuration. Media Vision's JAZZ.SYS (1993, on
+the Philips 16MVLCARD driver disk for Gateway) maps it with three writes to the game port 201h:
+AFh - n and 50h + n (n, 0-3, is the chip index), then the SB base bits 6-4 with the MPU-401
+base bits 5-4 in bits 1-0. DSP command FAh returns the board revision, 1xh on a Jazz16, and FBh
+takes the DMAs (16-bit in bits 7-4, 8-bit in 3-0: channel 1, 3, 5, 7 = 1-4) and IRQs (MPU-401 in
+bits 7-4, SB in 3-0: IRQ 5, 2/9, 3, 7, 10, 15 = 1-6). Linux `jazz16.c` does the same, and JAZZ.SYS
+also goes resident with an INT 2Fh (AH = BCh, "MV") interface that Media Vision's PCM.COM looks
+for. 16-bit playback is DSP command A4h, then the SB 2.0 command 14h with the length in samples
+on the 16-bit DMA: SB16 commands (Bxh) don't play on it. 86Box's `jazz16` starts unmapped, as
+the chip's own driver expects, and decodes the same writes (`snd_jazz16.c`, `snd_sb_dsp.c`).
+
+`init_jazz16` runs after the ESS and OPTi probes and before the SB16 check. It sends FAh only to
+a DSP that answered v3.xx, so an SB16 (where FAh writes 8051 RAM) never gets it, and accepts the
+reply only when it arrives with the data-available bit set. **JAZZPLAY** (`tools/dos/JAZZPLAY.C`,
+`tcc -f- JAZZPLAY.C`) plays one 8-bit block (14h) and one 16-bit block (A4h, 14h), with handlers on
+IRQ 3, 5, 7, 9, 10, 15 and channels 1, 3 (8-bit) and 1, 3, 5, 7 (16-bit) all programmed, and
+reports which ones the card used. On pnp2 and nopnp (the same results on both):
+
+| BLASTER | UNISOUND `/NOPNP` | `/NOPNP /R` | DMAPLAY, JAZZPLAY, MPUDET |
+|---|---|---|---|
+| before any setup | | "No card detected" | |
+| not set | `ADD:220 IRQ:5 DMA:1 HDMA:5 MPU:330/I9`, `SET BLASTER=A220 I5 D1 H5 P330 T4` | `ADD:220 IRQ:5 MPU:330` | 8-bit IRQ 5 DMA 1, 16-bit IRQ 5 DMA 5; MPU at 330h |
+| `A240 I7 D3 H7 P300 U10 T4` | `ADD:240 IRQ:7 DMA:3 HDMA:7 MPU:300/I10` | `ADD:240 IRQ:7 MPU:300` | 8-bit IRQ 7 DMA 3, 16-bit IRQ 7 DMA 7; MPU at 300h, not 330h; nothing at 220h |
+| `A260 I10 D1 H5 P310 U3` | `ADD:260 IRQ:10 DMA:1 HDMA:5 MPU:310/I3` | `ADD:260 IRQ:10 MPU:310` | 8-bit IRQ 10 DMA 1, 16-bit IRQ 10 DMA 5; MPU at 310h |
+| `A230 I15 D3 H3 P320` | `ADD:230 IRQ:15 DMA:3 HDMA:3 MPU:320/I9` | `ADD:230 IRQ:? MPU:320` | 8-bit IRQ 15 DMA 3; 16-bit on IRQ 15, channel 3 moves 4000 of 8000 bytes; MPU at 320h |
+| `A250 I3 D1 H1 P330 U7` | `ADD:250 IRQ:3 DMA:1 HDMA:1 MPU:330/I7` | | 8-bit IRQ 3 DMA 1; 16-bit on IRQ 3, channel 1 moves 4000 bytes |
+| `A280 I11 D0 H6 P340 U4` | defaults: `ADD:220 IRQ:5 DMA:1 HDMA:5 MPU:330/I9` | | 8-bit IRQ 5 DMA 1, 16-bit IRQ 5 DMA 5 |
+
+`/NOPNP /D` finds the card and leaves it unchanged. The probe wakes the chip with the MPU-401 at
+300h, as JAZZ.SYS does without its P option: 86Box won't move the MPU-401 from 330h to 310h (a
+fix for Windows 95). With the 16-bit DMA on an 8-bit channel 86Box takes the 14h length as bytes,
+so that block stops halfway; real cards are untested there (JAZZ.SYS's manual lists only 5 and 7).
+`/R` can't read the DMAs; its IRQ comes from the F2h test, which covers IRQ 3, 5, 7, 9 and 10.
+The MPU-401 IRQ isn't tested.
+
 ## The non-PnP SB16 check and older DSPs
 
 On a real Sound Blaster Pro 2, fix-3's non-PnP SB16 check logged `SB16 220: E1 AA` on the first
@@ -574,6 +612,14 @@ against the build before it (`83dd63c`): 824 of the 1008 outputs were identical,
 differ only by the new lines for an older DSP, on `UNISOUND`, `/R` and `/NOPNP` where no PnP card
 is set up and a DSP 1.xx-3.xx answers. The default commands don't include `/XESSB`, so `83dd63c`
 was tested on its own (above); `0863ab4` gave the same output as `main` on every entry.
+
+The Jazz16 build ran `sb16_pnp`, `sb16`, `sbprov2`, `ess_es1869`, `ess_es1688`,
+`opti_82c930`, `cs4236b`, `ymf719`, `guspnp` and `sbawe32_pnp` on pnp2 and nopnp with `/LOG`,
+`/NOPNP /LOG`, `/R`, `/NOPNP /R` and `/?` against `main` (`opti_82c929` isn't an 86Box card; the
+82C929's `acermagic_s20` and `mirosound_pcm10` ran on nopnp instead). The differences are the
+Jazz16 line in the hint after an older DSP ("ESS ES688/ES1688, OPTi or Media Vision Jazz16 chip?
+Try /NOPNP.") and the new `/LOG` lines of `/NOPNP` where nothing else answered: the DSPs v3.01,
+v3.02 and v4.xx found after each wake-up, FAh answered with nothing (`FA 00`) on v3.xx and not sent to v4.xx.
 
 ## Small-model build
 

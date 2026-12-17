@@ -302,6 +302,8 @@ int mpu_port = 0x0330; /* MPU-401 port (P) */
    an EMU8000, 0 if none. The defaults above don't count. */
 unsigned hint_mpu = 0;
 unsigned hint_awe = 0;
+/* For the BLASTER hint: the T (card type) to print, 0 = from the H DMA (T6 with H, else T4). */
+unsigned char hint_t = 0;
 int joy_port = 0x0299;         /* gameport (J); 0x299 = not set */
 int wss_port = 0x0530;         /* WSS codec port (W) */
 int yamaha_ctl_port = 0x0370;  /* Yamaha OPL3-SAx control port (R) */
@@ -476,6 +478,8 @@ int init_opti928(void);
 void probe_opti_ctl(void);
 int init_opti930(void);
 int init_es688(void);
+int init_jazz16(void);
+void jazz16_wake(int idx, int port, int mpu);
 int init_nonpnp_fallback(void);
 void sb_dsp_flush(int port);
 int opt_value(char *s);
@@ -486,7 +490,7 @@ unsigned char sb_dsp_read(int port);
 int ess_mixer_writable(int port, unsigned char reg, unsigned char mask);
 unsigned char ess_ext_read(int port, unsigned char reg);
 void ess_ext_set(int port, unsigned char reg, unsigned char sel);
-void ess_irq_test(int port);
+int ess_irq_test(int port);
 void dlog(char *fmt, ...);
 
 /* Entry point. Uppercases every argument and parses the options into the global settings:
@@ -771,7 +775,10 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929), init_jazz16 and init_nonpnp_sb16 in turn. init_jazz16 comes after
+      the ESS and OPTi probes, so its game-port wake-up writes reach only systems where none of
+      those chips answered, and before init_nonpnp_sb16, which would take a Jazz16's DSP v3.xx
+      for a jumpered SB Pro.
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -833,7 +840,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
         return 0;
     }
     if (nopnp_mode == 1) {
-        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
+        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 && init_jazz16() == 0 &&
             init_nonpnp_sb16() == 0) {
             puts("No card detected");
             no_card_hint();
@@ -3066,7 +3073,7 @@ void print_blaster_hint(int port, int irq, int dma, int hdma)
         free(dup);
     }
     if (t < 0) {
-        printf(" T%d", hdma >= 0 ? 6 : 4);
+        printf(" T%d", hint_t > 0 ? hint_t : hdma >= 0 ? 6 : 4);
     }
     puts("");
 }
@@ -3899,7 +3906,7 @@ int init_nonpnp_sb16(void)
                "A jumpered Creative SB or SB Pro needs no setup; other cards may need options.",
                nopnp_mode == 1 ? "" : "\n", old_maj, old_min, old_port);
         if (nopnp_mode == 0) {
-            printf("\nESS ES688/ES1688 or OPTi chip? Try /NOPNP.");
+            printf("\nESS ES688/ES1688, OPTi or Media Vision Jazz16 (MVD1216) chip? Try /NOPNP.");
         }
         /* configure_pnp ends the line itself after a plain PnP scan */
         if (nopnp_mode != 0 || opt_log != 0) {
@@ -5960,7 +5967,7 @@ int init_nonpnp_fallback(void)
 {
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
+        if (init_es688() || init_opti930() || init_opti928() || init_jazz16()) {
             return 1;
         }
     }
@@ -6365,8 +6372,9 @@ void irq_hook(int n, unsigned off)
 
 /* /LOG: find out which IRQ the ESS chip at port really uses, as ESSCFG does: with handlers on
    IRQ 3, 5, 7, 9 and 10 (unmasked for the test), send DSP command 0xF2 (raise an interrupt)
-   up to three times. The vectors and masks are restored afterwards. */
-void ess_irq_test(int port)
+   up to three times. The vectors and masks are restored afterwards. Also used by init_jazz16,
+   whose IRQ setting can't be read back. Returns the IRQ seen, 0 if none. */
+int ess_irq_test(int port)
 {
     static int irqs[5] = {3, 5, 7, 9, 10};
     int i, t, k;
@@ -6403,6 +6411,7 @@ void ess_irq_test(int port)
     enable();
     dlog("F2 IRQ, %d tries: 3=%d 5=%d 7=%d 9=%d 10=%d", t, irq_hits[3], irq_hits[5], irq_hits[7],
          irq_hits[9], irq_hits[10]);
+    return got;
 }
 
 /* /NOPNP: detect and configure a non-PnP ESS ES688/ES1688. For each base from 0x220 to 0x260 it
@@ -6605,4 +6614,151 @@ int init_es688(void)
         }
     }
     return 0;
+}
+
+/* Media Vision Jazz16 (MVD1216): send the wake-up sequence that maps the SB part of chip idx
+   (0-3) at port (210h-260h) and its MPU-401 at mpu (300h-330h): AFh - idx, 50h + idx, then
+   port bits 6-4 with mpu bits 5-4 in bits 1-0, all written to the game port 201h. Media
+   Vision's JAZZ.SYS (1993) and Linux sound/isa/sb/jazz16.c send it this way, and the 86Box
+   card (src/sound/snd_jazz16.c) decodes it so. A write to 201h only fires the game port's one-shots,
+   so other cards ignore it. */
+void jazz16_wake(int idx, int port, int mpu)
+{
+    outportb(0x201, 0xaf - idx);
+    delay(1);
+    outportb(0x201, 0x50 + idx);
+    delay(1);
+    outportb(0x201, (port & 0x70) | ((mpu & 0x30) >> 4));
+    delay(1);
+}
+
+/* /NOPNP: detect and configure a Media Vision Jazz16 (MVD1216: Pro Sonic 16, Premium/Pro 3-D,
+   Deluxe 16, Logitech SoundMan Wave and OEM cards), doing what JAZZ.SYS does. The chip's SB
+   part answers nowhere until the wake-up sequence (jazz16_wake) maps it, so for each chip index
+   0-3 it is woken at 220h with the MPU-401 at 300h (the value JAZZ.SYS sends without its P
+   option; in 86Box the MPU-401 also won't move from 330h to 310h), and its DSP reset there. It
+   is a Jazz16 if the DSP is v3.xx (E1h) and DSP command FAh returns a board revision of 1xh,
+   the check of JAZZ.SYS and Linux jazz16.c. The version check comes first so that an SB16,
+   where FAh writes 8051 RAM, never gets FAh; an SB Pro gives no reply to it. Then the base
+   (A, 220h-260h), MPU-401 port (P, 300h-330h) and chip index go to the wake-up sequence again,
+   and DSP command FBh sets the DMAs and IRQs: the first byte has the 16-bit DMA (H) in bits 7-4
+   and the 8-bit DMA (D) in bits 3-0, coded 1, 3, 5, 7 = 1-4; the second the MPU IRQ (U) in
+   bits 7-4 and the IRQ (I) in bits 3-0, coded 5, 2/9, 3, 7, 10, 15 = 1-6 (JAZZ.SYS's tables,
+   the same as Linux jazz16.c). Defaults are JAZZ.SYS's: 220h, IRQ 5, DMA 1, 16-bit DMA 5,
+   MPU 330h, MPU IRQ 9 (its Q2). The mixer is set up as an SB Pro's (Linux uses its SB Pro mixer
+   for the Jazz16), and the BLASTER hint has T4, as Media Vision's installer writes it: the
+   Jazz16 plays 16-bit sound through its own commands, not the SB16's.
+   The settings are write-only, so /R looks for the DSP at 220h-260h without waking it, finds
+   the IRQ with ess_irq_test and the MPU-401 by its status port; /D, as for other jumperless
+   non-PnP cards, only reports the card. With /LOG, ess_irq_test also checks the new IRQ.
+   Returns 1 if a card was found, else 0. */
+int init_jazz16(void)
+{
+    static unsigned char irqv[16] = {0, 0, 2, 3, 0, 1, 0, 4, 0, 2, 5, 0, 0, 0, 0, 6};
+    static unsigned char dmav[8] = {0, 1, 0, 2, 0, 3, 0, 4};
+    int port = 0x220;
+    int idx = 0;
+    int i;
+    int k;
+    unsigned mpu;
+    unsigned char maj = 0;
+    unsigned char min = 0;
+    unsigned char rev = 0;
+    unsigned char st;
+    int look = opt_read != 0 || opt_disable != 0; /* find the card without moving it */
+    for (i = 0; i < (look ? 5 : 4) && rev == 0; i++) {
+        if (look) {
+            port = 0x220 + i * 0x10;
+        } else {
+            idx = i;
+            jazz16_wake(idx, port, 0x300);
+        }
+        if (!sb_dsp_reset(port)) {
+            continue;
+        }
+        sb_dsp_flush(port);
+        sb_dsp_write(port, 0xe1);
+        maj = sb_dsp_read(port);
+        min = sb_dsp_read(port);
+        if (maj == 3) {
+            sb_dsp_write(port, 0xfa);
+            for (k = 0; k < 100 && !(inportb(port + 0xe) & 0x80); k++) {
+                delay(1);
+            }
+            if (inportb(port + 0xe) & 0x80) {
+                rev = inportb(port + 0xa);
+            }
+            if ((rev & 0xf0) != 0x10) {
+                rev = 0;
+                sb_dsp_reset(port); /* drop a second byte or a pending command */
+            }
+        }
+        dlog("Jazz16 %X/%d: E1 %02X %02X, FA %02X", port, idx, maj, min, rev);
+    }
+    if (rev == 0) {
+        return 0;
+    }
+    sb_dsp_write(port, 0xfe); /* model and status bytes, for /LOG only */
+    k = sb_dsp_read(port);
+    st = sb_dsp_read(port);
+    dlog("FE %02X %02X", k, st);
+    printf("Card detected: Media Vision Jazz16 (MVD1216) at [%xh] DSP: v%d.%02d\n", port, maj, min);
+    if (look) {
+        if (opt_read == 0) {
+            puts("Non-PnP card, can't be disabled. Card left unchanged.");
+            return 1;
+        }
+        puts("Reading card current settings...");
+        k = ess_irq_test(port);
+        printf("Settings: ADD:%X IRQ:", port);
+        printf(k > 0 ? "%d" : "?", k);
+        for (mpu = 0x330; mpu >= 0x300; mpu -= 0x10) {
+            st = inportb(mpu + 1);
+            if (st == 0xbf || st == 0x3f) {
+                printf(" MPU:%X", mpu);
+                break;
+            }
+        }
+        puts(" (DMAs can't be read)");
+        return 1;
+    }
+    sb_hdma = 5; /* BLASTER without H: JAZZ.SYS's default */
+    puts(parse_blaster() ? "Loading BLASTER values..." : "Loading default values...");
+    if (sb_port > 0x260 || (sb_port & 0xf) != 0) {
+        sb_port = 0x220;
+    }
+    if (irqv[sb_irq] == 0) {
+        sb_irq = 5;
+    }
+    if (sb_dma != 1 && sb_dma != 3) {
+        sb_dma = 1;
+    }
+    if (dmav[sb_hdma] == 0) {
+        sb_hdma = 5;
+    }
+    if ((mpu_port & ~0x30) != 0x300) {
+        mpu_port = 0x330;
+    }
+    if (mpu_irq < 0 || irqv[mpu_irq] == 0) {
+        mpu_irq = 9;
+    }
+    jazz16_wake(idx, sb_port, mpu_port);
+    if (!sb_dsp_reset(sb_port)) {
+        printf("No answer at %Xh after moving the card.\n", sb_port);
+        return 1;
+    }
+    sb_dsp_write(sb_port, 0xfb);
+    sb_dsp_write(sb_port, dmav[sb_hdma] << 4 | dmav[sb_dma]);
+    sb_dsp_write(sb_port, irqv[mpu_irq] << 4 | irqv[sb_irq]);
+    if (opt_log) {
+        ess_irq_test(sb_port);
+    }
+    printf("Settings: ADD:%X IRQ:%d DMA:%d HDMA:%d MPU:%X/I%d\n", sb_port, sb_irq, sb_dma, sb_hdma,
+           mpu_port, mpu_irq);
+    hint_mpu = mpu_port;
+    sbpro_mixer_set();
+    print_mixer("Jazz16", -1, -1);
+    hint_t = 4;
+    print_blaster_hint(sb_port, sb_irq, sb_dma, sb_hdma);
+    return 1;
 }

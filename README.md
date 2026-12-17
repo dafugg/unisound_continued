@@ -102,6 +102,18 @@ A few card IDs and the options `/XSLAM` and `/XESSB` are experimental: see
 - **OPTi 82C929 (MAD16 Pro):** for example the Boca Research Sound Expression 4294 and SE1440.
   SB Pro mode, with the MPU-401 (BLASTER P and U); experimental, see
   [Wanted](#wanted-testers-and-pnp-dumps).
+- **Media Vision Jazz16 (MVD1216):** Pro Sonic 16, Premium/Pro 3-D, Deluxe 16, Logitech SoundMan
+  Wave and OEM cards (Cardinal 16MVCARD for Gateway 2000, Philips 16MVLCARD, Octek MV-16 and
+  others). Does what Media Vision's JAZZ.SYS does: wakes the chip through port 201h and sets the
+  base (BLASTER A, 220h-260h), IRQ (I: 2/9, 3, 5, 7, 10, 15), 8-bit DMA (D: 1, 3), 16-bit DMA (H:
+  5, 7, or 1, 3) and the MPU-401 (P: 300h-330h, IRQ U; default 2, the card's IRQ 2 line, which an
+  AT delivers as IRQ 9, so `U2` and `U9` are the same and UNISOUND shows 9). The settings are
+  write-only, so `/R` shows the base, the IRQ it raises and the MPU-401. 16-bit sound uses the
+  Jazz16's own commands, not the SB16's, so only programs with Jazz16 support play it (`T4` in
+  BLASTER, as Media Vision's installer writes it). JAZZ.SYS also stays resident with an INT 2Fh
+  interface that Media Vision's own PCM.COM looks for; the hardware doesn't need it. Not the older
+  MVD1208 ("Jazz8", MultiWave Platinum 16, Logitech SoundMan Games), which no source describes.
+  Experimental, see [Wanted](#wanted-testers-and-pnp-dumps).
 
 On the OPTi 82C928, 82C929 and 82C930, `/NOPNP /XWSS` sets up Windows Sound System mode instead of
 SB Pro mode, as OPTi's own SNDINIT does; OPTi's documentation treats them as one mode at a time.
@@ -230,6 +242,7 @@ If you have one of these cards, please open a GitHub issue with:
 | ESS1878, ESS1879 | ESS ES1878 / ES1879 | ES1869 | ESS's data sheets give them the ES1869's layout and bypass key; 86Box ES1869 with each chip's internal PnP ROM from its data sheet |
 | ESS0100, ESS0102 | ESS ES688/ES1688 PnP cards | ES968 layout (SB and FM on LD0), MPU-401 on LD1 with its own IRQ, game port LD2, IDE LD3 | only 86Box's `ess_ess0100_pnp` and `ess_ess0102_pnp`, whose PnP data is a reconstruction, not a dump from a real card. A `UNISOUND /LOG` from a real card, and whether sound, FM and MIDI work, would settle it |
 | none (`/NOPNP`) | OPTi 82C929 (MAD16 Pro): Boca Research Sound Expression 4294 and SE1440, miro PCM10, Acer Magic S20 | OPTi 82C929, SB Pro or WSS (`/XWSS`, `ULTRA16`) | its data sheet; 86Box `acermagic_s20` and `mirosound_pcm10`, where it leaves the same registers as OPTi's own SNDINIT; on real hardware a Boca Research SE1440 (82C929), a NewCom High Fidelity 16i and a Turtle Beach Monte Carlo (both 82C929A) work in SB mode, and the Monte Carlo also in WSS mode (`/XWSS`). WSS reports from other cards are still wanted |
+| none (`/NOPNP`) | Media Vision Jazz16 (MVD1216) cards | Jazz16, as JAZZ.SYS sets it up | JAZZ.SYS (Philips 16MVLCARD driver disk, Gateway OEM), Linux jazz16.c; 86Box `jazz16`, where 8-bit and 16-bit DMA and the MPU-401 work after setup. Not yet tried on a real card |
 
 ### Held back: need a PnP dump first
 
