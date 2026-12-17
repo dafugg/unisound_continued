@@ -87,7 +87,7 @@ vendor drivers needed.
 A few card IDs and the options `/XSLAM` and `/XESSB` are experimental: see
 [Wanted](#wanted-testers-and-pnp-dumps).
 
-### Non-PnP cards (`/NOPNP`, experimental; install only one card)
+### Non-PnP cards (`/NOPNP`, experimental; install only one card, plus a GUS)
 
 - **Creative:** SB16 and AWE32 (software-configurable models), with the same EMU8000 setup as
   the PnP cards.
@@ -102,6 +102,28 @@ A few card IDs and the options `/XSLAM` and `/XESSB` are experimental: see
 - **OPTi 82C929 (MAD16 Pro):** for example the Boca Research Sound Expression 4294 and SE1440.
   SB Pro mode, with the MPU-401 (BLASTER P and U); experimental, see
   [Wanted](#wanted-testers-and-pnp-dumps).
+- **Gravis UltraSound (non-PnP):** the classic GUS (rev 2.x to 3.7), GUS MAX and GUS ACE, set up
+  from `ULTRASND` by `/NOPNP` as Gravis's ULTRINIT does; it may sit next to one of the cards
+  above or a PnP card (see below). Experimental, not yet tried on a real card.
+
+On a non-PnP GUS, UNISOUND does what ULTRINIT does, so DOS programs work without it: with
+`SET ULTRASND=port,dma,dma2,irq,irq2` (port 210-260, DMAs 1, 3, 5, 6, 7, IRQs 2, 3, 5, 7, 11, 12,
+15; the second DMA and IRQ may be 0), it finds the GF1 at the port, resets it with all voices
+stopped and silent, sets the DMA and IRQ latches (an equal second DMA or IRQ is shared with the
+first), and turns line out on, line in on with `/VL` above 0 and the mic with `/VM` above 0. On
+the rev 3.7 it also sets the ICS2101 mixer from `/V`, `/VF` (the GF1), `/VL`, `/VC` and `/VM`;
+on the MAX it enables the CS4231 codec at port + 10Ch and sets its mixer from `/VW`, `/VF`, `/VL`,
+`/VC` and `/VM`. The MAX's codec is not set from `ULTRA16`: there is only one `ULTRA16`, which
+UNISOUND reads for the OPTi WSS codec, so the MAX codec stays at port + 10Ch with the GUS DMAs and
+IRQ. Only `/NOPNP` sets up a GUS, with `ULTRASND` set, after the other non-PnP card (or alone); a
+plain `UNISOUND` never touches it, even with `ULTRASND` set. UNISOUND says why a GUS couldn't be
+set up (bad `ULTRASND`, no GUS at the port, a GUS PnP, which plain `UNISOUND` sets up). With a
+PnP card next to the GUS, use two lines, `UNISOUND` and then `UNISOUND /NOPNP`. On a PnP BIOS
+machine a single `UNISOUND /NOPNP` may be enough: in 86Box an SB16 PnP or AWE32 PnP that the
+BIOS has enabled at 220h is then set up as a non-PnP SB16 and the GUS after it, and both play;
+but other PnP cards, or a machine without a PnP BIOS, need the plain `UNISOUND` first. `/R`
+can't read a GUS back (its latches are write-only), and `/D` leaves it alone. Run UNISOUND before SBOS or MegaEm, as ULTRINIT is. The GF1 of the GUS Extreme
+and ViperMax, wired through their ES1688, is still left to Gravis's software.
 
 On the OPTi 82C928, 82C929 and 82C930, `/NOPNP /XWSS` sets up Windows Sound System mode instead of
 SB Pro mode, as OPTi's own SNDINIT does; OPTi's documentation treats them as one mode at a time.
@@ -132,7 +154,8 @@ UNISOUND uses 240, DMA 3 and 3, IRQ 11. Limitations:
 - No `SET ULTRASND=` line is printed when the variable is missing, as there is for `ULTRA16`.
 - `ULTRADIR` and Gravis's other variables are neither read nor set.
 - On the GUS Extreme and ViperMax (`/NOPNP`), UNISOUND sets up only the ES1688, from BLASTER; the
-  GF1 part and its `ULTRASND` are left to Gravis's software. Non-PnP GUS cards aren't supported.
+  GF1 part and its `ULTRASND` are left to Gravis's software. Other non-PnP GUS cards are set up
+  from `ULTRASND` (see above).
 
 This list comes from the source and hasn't been checked on a real card; see
 [Wanted](#wanted-testers-and-pnp-dumps).

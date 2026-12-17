@@ -326,6 +326,11 @@ int gus_dma = 3;       /* GUS DMA 1 */
 int gus_dma2 = 3;      /* GUS DMA 2 */
 int gus_irq = 0x000b;  /* GUS IRQ */
 int gus_irq2 = 0;      /* GUS IRQ 2 */
+int gus_done = 0;      /* init_gus_classic has run */
+/* Non-PnP GUS: the latch value for each IRQ (0-15) and DMA (0-7), 0 = not wired (Gravis SDK
+   VARS.C) */
+unsigned char gus_irq_latch[16] = {0, 0, 1, 3, 0, 2, 0, 4, 0, 1, 0, 5, 6, 0, 0, 7};
+unsigned char gus_dma_latch[8] = {0, 1, 0, 2, 0, 3, 4, 5};
 unsigned pnp_addr_port = 0x0279;  /* PnP address port */
 unsigned pnp_wdata_port = 0x0a79; /* PnP write data port */
 int pnp_rdata_port = 0;           /* PnP read data port (found by isolation) */
@@ -410,7 +415,7 @@ unsigned char opti93x_read(unsigned port, unsigned char idx);
 int pnp_isolate(unsigned port, unsigned char *buf);
 char *pnp_vendor_str(unsigned long *id);
 const struct card_id *card_id_lookup(const char *id);
-int parse_ultrasnd(void);
+int parse_ultrasnd(int classic);
 int parse_ultra16(int *port, int *dma, int *irq, int *rdma);
 int parse_blaster(void);
 void parse_cd(void);
@@ -477,6 +482,15 @@ void probe_opti_ctl(void);
 int init_opti930(void);
 int init_es688(void);
 int init_nonpnp_fallback(void);
+int init_gus_classic(void);
+char *gus_probe(unsigned char *rev);
+void gf1_w8(unsigned char reg, unsigned char val);
+void gf1_w16(unsigned char reg, unsigned val);
+unsigned char gf1_r8(unsigned char reg);
+void gf1_poke(unsigned long addr, unsigned char val);
+unsigned char gf1_peek(unsigned long addr);
+void gf1_clear_irqs(void);
+void ics_set(unsigned char chan, int vol, int flip);
 void sb_dsp_flush(int port);
 int opt_value(char *s);
 void es_enable_reads(int port);
@@ -771,7 +785,7 @@ void print_help(void)
 
    Steps:
    1. /CS goes straight to init_nonpnp_sb16. /NOPNP tries init_es688, init_opti930, init_opti928
-      (82C928 and 82C929) and init_nonpnp_sb16 in turn.
+      (82C928 and 82C929) and init_nonpnp_sb16 in turn, then init_gus_classic.
    2. Send the initiation key and isolate cards, scanning read-data ports from `port` upward
       until one answers. Each isolated card gets the next CSN.
    3. Identify each card by its vendor id (CTL, ALS, ESS..., see the CARD_* list). Cards before
@@ -833,8 +847,8 @@ int configure_pnp(int card, int list, int pass, unsigned port)
         return 0;
     }
     if (nopnp_mode == 1) {
-        if (init_es688() == 0 && init_opti930() == 0 && init_opti928() == 0 &&
-            init_nonpnp_sb16() == 0) {
+        found = init_es688() || init_opti930() || init_opti928() || init_nonpnp_sb16();
+        if (init_gus_classic() == 0 && found == 0) {
             puts("No card detected");
             no_card_hint();
             puts("");
@@ -1067,7 +1081,7 @@ int configure_pnp(int card, int list, int pass, unsigned port)
                 puts("Reading card current settings...\n");
             } else if (opt_disable == 0) {
                 if (type == CARD_GUSPNP) {
-                    if (parse_ultrasnd() == 0) {
+                    if (parse_ultrasnd(0) == 0) {
                         puts("Loading Unisound default settings...");
                     } else {
                         printf("%s environment var found! Loading settings...\n", "ULTRASND");
@@ -2687,9 +2701,10 @@ const struct card_id *card_id_lookup(const char *id)
 }
 
 /* Read the ULTRASND environment variable ("port,dma,dma2,irq,irq2") into gus_port, gus_dma,
-   gus_dma2, gus_irq and gus_irq2. Out-of-range fields are ignored.
+   gus_dma2, gus_irq and gus_irq2. Out-of-range fields are ignored. The port is 220-260 (hex),
+   or with classic (a non-PnP GUS, see init_gus_classic) also 210, which only its jumpers have.
    Returns 1 if the variable exists and has at least 3 fields, else 0. */
-int parse_ultrasnd(void)
+int parse_ultrasnd(int classic)
 {
     char *env = 0;
     char *dup = 0;
@@ -2709,7 +2724,8 @@ int parse_ultrasnd(void)
         hex = strtol(tok, 0, 16);
         switch (field) {
             case 0:
-                if (hex == 0x220 || hex == 0x230 || hex == 0x240 || hex == 0x250 || hex == 0x260) {
+                if (hex == 0x220 || hex == 0x230 || hex == 0x240 || hex == 0x250 || hex == 0x260 ||
+                    (classic && hex == 0x210)) {
                     gus_port = hex;
                     break;
                 }
@@ -5955,16 +5971,22 @@ void probe_opti_ctl(void)
 
 /* configure_pnp found no supported PnP card: try a non-PnP SB16 or AWE32. With /NOPNP after an
    OPTi match (nopnp_mode 2), first try the other /NOPNP cards as nopnp_mode 1 does, in case the
-   match was wrong. Returns 1 if a card was found, else 0. */
+   match was wrong. With /NOPNP only, then a non-PnP GUS from ULTRASND (init_gus_classic), which
+   may sit next to any of them. Returns 1 if a card was found, else 0. */
 int init_nonpnp_fallback(void)
 {
+    int found = 0;
     if (nopnp_mode == 2) {
         dlog("no OPTi set up: other /NOPNP cards");
-        if (init_es688() || init_opti930() || init_opti928()) {
-            return 1;
-        }
+        found = init_es688() || init_opti930() || init_opti928();
     }
-    return init_nonpnp_sb16();
+    if (found == 0) {
+        found = init_nonpnp_sb16();
+    }
+    if (nopnp_mode != 0) {
+        found |= init_gus_classic();
+    }
+    return found;
 }
 
 /* /NOPNP: detect and configure a non-PnP OPTi 82C930 (control registers at 0xE0E). Applies the
@@ -6605,4 +6627,298 @@ int init_es688(void)
         }
     }
     return 0;
+}
+
+/* Non-PnP Gravis UltraSound: GF1 registers at the GUS base gus_port. Global and voice registers
+   are selected at + 0x103, with 8-bit data at + 0x105 and 16-bit data at + 0x104 (Gravis SDK
+   GF1HWARE.H). */
+void gf1_w8(unsigned char reg, unsigned char val)
+{
+    outportb(gus_port + 0x103, reg);
+    outportb(gus_port + 0x105, val);
+}
+void gf1_w16(unsigned char reg, unsigned val)
+{
+    outportb(gus_port + 0x103, reg);
+    outport(gus_port + 0x104, val);
+}
+unsigned char gf1_r8(unsigned char reg)
+{
+    outportb(gus_port + 0x103, reg);
+    return inportb(gus_port + 0x105);
+}
+
+/* GF1 DRAM byte at addr: the address goes in registers 43h (bits 15-0) and 44h (bits 19-16),
+   the byte through + 0x107. */
+void gf1_poke(unsigned long addr, unsigned char val)
+{
+    gf1_w16(0x43, (unsigned)addr);
+    gf1_w8(0x44, (unsigned char)(addr >> 16));
+    outportb(gus_port + 0x107, val);
+}
+unsigned char gf1_peek(unsigned long addr)
+{
+    gf1_w16(0x43, (unsigned)addr);
+    gf1_w8(0x44, (unsigned char)(addr >> 16));
+    return inportb(gus_port + 0x107);
+}
+
+/* Clear pending GF1 interrupts by reading their status: + 6, DMA control 41h, sampling control
+   49h and the voice IRQ status 8Fh (SDK RESET.C). */
+void gf1_clear_irqs(void)
+{
+    inportb(gus_port + 6);
+    gf1_r8(0x41);
+    gf1_r8(0x49);
+    gf1_r8(0x8f);
+}
+
+/* GUS 3.7: set ICS2101 mixer channel chan (0 mic, 1 line, 2 CD, 3 GF1, 5 master) to volume
+   vol (0-99, 0 mutes), as the SDK's ICSMIX.C does: the channel's address goes to + 0x506 and
+   the value to + 0x106, first the control (1 left, 2 right, 0 mute; board rev 5 has the GF1
+   and master channels the other way round, flip) and then the attenuation (7Fh = 0 dB, 0.5 dB
+   steps). */
+void ics_set(unsigned char chan, int vol, int flip)
+{
+    unsigned char att = 0x7f - (100 - vol) * 0x3f / 0x61;
+    int lr;
+    for (lr = 0; lr < 2; lr++) {
+        outportb(gus_port + 0x506, chan << 3 | lr);
+        outportb(gus_port + 0x106, vol > 0 ? (lr ^ flip) + 1 : 0);
+        outportb(gus_port + 0x506, chan << 3 | 2 | lr);
+        outportb(gus_port + 0x106, att);
+    }
+}
+
+/* Find the non-PnP GUS at the ULTRASND base for init_gus_classic and return its board
+   revision in *rev, or return why it can't be set up. The port must be 210-260 and the DMAs and
+   IRQs ones the latches take (DMA 1, 3, 5, 6, 7; IRQ 2/9, 3, 5, 7, 11, 12, 15; the second DMA and
+   IRQ may also be 0, none). Checks, before anything is configured:
+   - InterWave (GUS PnP, which configure_pnp sets up instead): GF1 register 5Bh keeps its high
+     nibble but takes a new low nibble (Linux sound/isa/gus/interwave.c); the old value is put
+     back.
+   - the GF1 reset register 4Ch reads back 0 in reset and 1 out of it (Linux gusmax.c), and two
+     bytes written to DRAM 0 and 1 read back (SDK INIT.C UltraPing).
+   - the board revision at + 0x506 (FFh up to rev 3.4, 5-9 rev 3.7 with the ICS2101 mixer,
+     0Ah/0Bh MAX, 30h ACE, 50h Extreme; Linux gus_main.c). The Extreme's GF1 is placed and wired
+     through its ES1688, so it is left to Gravis's software. */
+char *gus_probe(unsigned char *rev)
+{
+    unsigned char a, b, r0, r1, d0, d1;
+    gus_port = 0;
+    if (parse_ultrasnd(1) == 0 || gus_port == 0) {
+        return "needs port (210-260),dma,dma2,irq,irq2";
+    }
+    if (gus_dma_latch[gus_dma] == 0 || gus_irq_latch[gus_irq] == 0 ||
+        (gus_dma2 != 0 && gus_dma_latch[gus_dma2] == 0) ||
+        (gus_irq2 != 0 && gus_irq_latch[gus_irq2] == 0)) {
+        return "DMA 1,3,5,6,7 and IRQ 2,3,5,7,11,12,15 only";
+    }
+    a = gf1_r8(0x5b);
+    gf1_w8(0x5b, ~a);
+    b = gf1_r8(0x5b);
+    gf1_w8(0x5b, a);
+    gf1_w8(0x4c, 0);
+    delay(1);
+    r0 = gf1_r8(0x4c) & 7;
+    gf1_w8(0x4c, 1);
+    delay(1);
+    r1 = gf1_r8(0x4c) & 7;
+    gf1_poke(0, 0xaa);
+    gf1_poke(1, 0x55);
+    d0 = gf1_peek(0);
+    d1 = gf1_peek(1);
+    *rev = inportb(gus_port + 0x506);
+    dlog("GUS %X: 5B %02X/%02X, 4C %X/%X, DRAM %02X %02X, rev %02X", gus_port, a, b, r0, r1, d0, d1,
+         *rev);
+    if ((a & 0xf0) == (b & 0xf0) && (a & 0x0f) != (b & 0x0f)) {
+        return "a GUS PnP (InterWave), set up without /NOPNP";
+    }
+    if (r0 != 0 || r1 != 1 || d0 != 0xaa || d1 != 0x55) {
+        return "no GUS found at that port";
+    }
+    if (*rev == 0x50) {
+        return "GUS Extreme, its GF1 is left to Gravis's software";
+    }
+    return 0;
+}
+
+/* Set up a non-PnP Gravis UltraSound (GF1 card: rev 2.x to 3.7, MAX, ACE) at the ULTRASND base
+   the way Gravis's ULTRINIT leaves it, so that DOS programs work without ULTRINIT. Runs once,
+   only with /NOPNP and ULTRASND set: after the /NOPNP cards (or, after an OPTi 82C924/925 match,
+   from init_nonpnp_fallback), so a plain UNISOUND never touches a GUS. Not with /D, nor with /R (the latches
+   and mix control are write-only). Following the Gravis SDK (UltraOpen: RESET.C, INIT.C):
+   - sizes the DRAM in 256 KB banks (a byte at the start of each bank, written from the top
+     down so that a bank that mirrors bank 0 doesn't count),
+   - resets the GF1 and its MIDI port (not on the ACE, which has none), turns its DMA, timer and
+     sampling interrupts off, sets 14 active voices (44.1 kHz) and stops all 32 voices at volume
+     0, with DRAM 0 and 1 (where they point) zeroed, then lets the GF1 run with its IRQ and DAC
+     on (4Ch = 7),
+   - writes the DMA and IRQ latches at + 0xB in the SDK's order (selected by mix control bit
+     6), the second DMA or IRQ combined with the first (bit 6) when they are equal, and the
+     mix control at + 0: latches on, line out on, line in when /VL is above 0, mic when /VM is,
+   - rev 3.7: sets the ICS2101 mixer from /V (master), /VF (GF1), /VL, /VC and /VM,
+   - MAX: enables the CS4231 at + 0x10C (control register at + 0x106: codec port bits, 16-bit
+     DMA flags, enable; Linux gusmax.c), puts it in mode 2 with autocalibration and the 2.8 V
+     output level (SDK CODEC/OPEN16.C), and sets its mixer from /VW (DAC), /VF (AUX1, the GF1),
+     /VC (AUX2), /VL and /VM (mono in); line in and mic stay on at the mix control, as Linux
+     does, since the codec mutes them.
+   Without the GUS (or with a bad ULTRASND) it says why. Returns 1 if a GUS was set up, else 0. */
+int init_gus_classic(void)
+{
+    char *env = getenv("ULTRASND");
+    char *why;
+    char *name = "UltraSound";
+    unsigned char rev = 0xff;
+    unsigned char irqv, dmav, mix, v;
+    unsigned codec;
+    int i;
+    int ram = 0;
+    int max;
+
+    if (gus_done != 0 || env == 0 || opt_disable != 0 || nopnp_mode == 0) {
+        return 0;
+    }
+    gus_done = 1;
+    if (opt_read != 0) {
+        printf("GUS (ULTRASND=%s): settings are write-only, not read.\n", env);
+        return 0;
+    }
+    why = gus_probe(&rev);
+    if (why != 0) {
+        printf("GUS (ULTRASND=%s): %s.\n", env, why);
+        return 0;
+    }
+    max = rev == 0x0a || rev == 0x0b;
+    if (rev >= 5 && rev <= 9) {
+        name = "UltraSound 3.7";
+    } else if (max) {
+        name = "UltraSound MAX";
+    } else if (rev == 0x30) {
+        name = "UltraSound ACE";
+    }
+    for (i = 3; i >= 0; i--) {
+        gf1_poke((unsigned long)i << 18, 0x5a + i);
+    }
+    for (i = 0; i < 4 && gf1_peek((unsigned long)i << 18) == 0x5a + i; i++) {
+        ram += 256;
+    }
+    printf("Card detected: Gravis %s at [%xh], rev %02X, %d KB RAM\n", name, gus_port, rev, ram);
+    for (i = 0; i < 4; i++) {
+        gf1_poke((unsigned long)i << 18, 0);
+    }
+    gf1_poke(1, 0);
+    gf1_w8(0x4c, 0);
+    delay(1);
+    gf1_w8(0x4c, 1);
+    delay(1);
+    if (rev != 0x30) {
+        outportb(gus_port + 0x100, 3);
+        delay(1);
+        outportb(gus_port + 0x100, 0);
+    }
+    gf1_w8(0x41, 0);
+    gf1_w8(0x45, 0);
+    gf1_w8(0x49, 0);
+    gf1_w8(0x0e, 0xc0 | 13);
+    gf1_clear_irqs();
+    for (i = 0; i < 32; i++) {
+        outportb(gus_port + 0x102, i);
+        gf1_w8(0x00, 3); /* voice stopped */
+        gf1_w8(0x0d, 3); /* volume ramp stopped */
+        delay(1);
+        gf1_w16(0x01, 0x400);
+        for (v = 2; v <= 5; v++) {
+            gf1_w16(v, 0); /* start and end addresses */
+        }
+        gf1_w8(0x06, 1);
+        gf1_w8(0x07, 0x10);
+        gf1_w8(0x08, 0xe0);
+        gf1_w16(0x09, 0); /* volume */
+        gf1_w16(0x0a, 0); /* current address */
+        gf1_w16(0x0b, 0);
+        gf1_w8(0x0c, 7); /* pan centre */
+    }
+    gf1_clear_irqs();
+    gf1_w8(0x4c, 7);
+    irqv = gus_irq_latch[gus_irq] | (gus_irq2 == gus_irq ? 0x40 : gus_irq_latch[gus_irq2] << 3);
+    dmav = gus_dma_latch[gus_dma] | (gus_dma2 == gus_dma ? 0x40 : gus_dma_latch[gus_dma2] << 3);
+    mix = 0x0b;
+    outportb(gus_port + 0xf, 5);
+    outportb(gus_port, mix);
+    outportb(gus_port + 0xb, 0);
+    outportb(gus_port + 0xf, 0);
+    for (i = 0; i < 2; i++) {
+        outportb(gus_port, mix);
+        outportb(gus_port + 0xb, i == 0 ? dmav | 0x80 : dmav);
+        outportb(gus_port, mix | 0x40);
+        outportb(gus_port + 0xb, irqv);
+    }
+    outportb(gus_port + 0x102, 0);
+    mix = 0x08 | (max || line_vol > 0 ? 0 : 1) | (max || mic_vol > 0 ? 4 : 0);
+    outportb(gus_port, mix);
+    outportb(gus_port + 0x102, 0);
+    dlog("GUS latches: DMA %02X IRQ %02X, mix %02X", dmav, irqv, mix);
+    printf("Settings: ADD:%X DMA:%d,%d IRQ:%d,%d\n", gus_port, gus_dma, gus_dma2, gus_irq,
+           gus_irq2);
+    if (rev >= 5 && rev <= 9) {
+        ics_set(0, mic_vol, 0);
+        ics_set(1, line_vol, 0);
+        ics_set(2, cd_vol, 0);
+        ics_set(3, fm_vol, rev == 5);
+        ics_set(5, master_vol, rev == 5);
+        printf("GUS ICS2101 Mixer [VOL:%d SYNTH:%d LIN:%d CD:%d MIC:%d]\n", master_vol, fm_vol,
+               line_vol, cd_vol, mic_vol);
+    } else if (!max) {
+        printf("GUS Mixer [LIN:%s MIC:%s]\n", line_vol > 0 ? "on" : "off",
+               mic_vol > 0 ? "on" : "off");
+    }
+    if (max) {
+        codec = gus_port + 0x10c;
+        v = ((gus_port >> 4) & 0xf) | (gus_dma > 3 ? 0x10 : 0) | (gus_dma2 > 3 ? 0x20 : 0) | 0x40;
+        outportb(gus_port + 0x106, v);
+        for (i = 0; i < 100 && (inportb(codec) & 0x80); i++) {
+            delay(1);
+        }
+        outportb(codec, 0x0c);
+        mix = inportb(codec + 1) & 0x0f;
+        dlog("GUS MAX control %02X, codec %X I12 version %X", v, codec, mix);
+        if (mix < 1 || mix > 14) {
+            printf("The MAX's codec at %X doesn't answer.\n", codec);
+        } else {
+            inportb(codec + 2);
+            outportb(codec + 2, 0);
+            idx01_write(codec, 0x0c, 0x40); /* I12: mode 2 */
+            idx01_write(codec, 0x49, 0x08); /* MCE + I9: autocalibrate, two DMAs, all off */
+            idx01_write(codec, 0x09, 0x08);
+            for (i = 0; i < 200; i++) {
+                outportb(codec, 0x0b);
+                if (!(inportb(codec) & 0x80) && !(inportb(codec + 1) & 0x20)) {
+                    break;
+                }
+                delay(1);
+            }
+            idx01_write(codec, 0x10, 0x80); /* I16: 2.8 V output level */
+            v = fm_vol > 0 ? (100 - fm_vol) * 0x1f / 0x61 : 0x80;
+            idx01_write(codec, 2, v);
+            idx01_write(codec, 3, v);
+            v = cd_vol > 0 ? (100 - cd_vol) * 0x1f / 0x61 : 0x80;
+            idx01_write(codec, 4, v);
+            idx01_write(codec, 5, v);
+            v = wave_vol > 0 ? (100 - wave_vol) * 0x3f / 0x61 : 0x80;
+            idx01_write(codec, 6, v);
+            idx01_write(codec, 7, v);
+            v = line_vol > 0 ? (100 - line_vol) * 0x1f / 0x61 : 0x80;
+            idx01_write(codec, 0x12, v);
+            idx01_write(codec, 0x13, v);
+            /* I26: mono (mic) in, 3 dB steps; mono out muted */
+            idx01_write(codec, 0x1a, mic_vol > 0 ? (100 - mic_vol) * 0xf / 0x61 | 0x40 : 0xc0);
+            printf("GUS MAX Mixer [WAV:%d SYNTH:%d LIN:%d CD:%d MIC:%d]\n", wave_vol, fm_vol,
+                   line_vol, cd_vol, mic_vol);
+            if (opt_log != 0) {
+                log_codec(codec);
+            }
+        }
+    }
+    return 1;
 }
